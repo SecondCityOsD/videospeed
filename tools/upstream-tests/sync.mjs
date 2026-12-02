@@ -12,10 +12,9 @@
 // injection order from overlay.js. Dependencies are never installed
 // automatically; the first run prints the pinned npm command.
 //
-// Expect failures in tests of things the fork replaces by design: chrome.*
-// storage and the content bridge, utils/blacklist.js and site-pattern.js
-// (site rules resolve in chrome), real shadow roots, adoptedStyleSheets and
-// upstream's inject.css file.
+// Expect failures in tests of things the fork replaces by design: the content
+// bridge (overlay.js) and the release script, real shadow roots,
+// adoptedStyleSheets and upstream's inject.css file.
 import fs from 'node:fs';
 import path from 'node:path';
 import { repoRoot, upstreamRoot, runDir, PINNED, INSTALL_HINT, overlayScripts } from './lib.mjs';
@@ -30,6 +29,32 @@ for (const sub of ['unit', 'integration', 'helpers', 'fixtures']) {
   });
 }
 fs.cpSync(path.join(repoRoot, 'src'), path.join(runDir, 'src'), { recursive: true });
+
+// Upstream's unit tests import the pure modules' exports by name; the fork's
+// copies are classic scripts that publish them on window.VSC instead. In the
+// run directory only, each one gets ES imports of the pure modules it follows
+// (the fork's load order) and named exports read back from window.VSC.
+const ESM_ADAPTED = [
+  'utils/key-maps.js',
+  'utils/messages.js',
+  'utils/site-pattern.js',
+  'utils/runtime-settings.js',
+];
+ESM_ADAPTED.forEach((rel, i) => {
+  const file = path.join(runDir, 'src', rel);
+  const text = fs.readFileSync(file, 'utf8');
+  const names = [...text.matchAll(/^window\.VSC\.(\w+) = \1;\r?$/gm)].map((m) => m[1]);
+  if (!names.length) {
+    throw new Error(`${rel}: no window.VSC exports found to adapt`);
+  }
+  const deps = ESM_ADAPTED.slice(0, i).map(
+    (dep) => `import './${path.posix.relative(path.posix.dirname(rel), dep)}';\n`
+  );
+  fs.writeFileSync(
+    file,
+    `${deps.join('')}${text}\nexport const { ${names.join(', ')} } = window.VSC;\n`
+  );
+});
 fs.copyFileSync(path.join(upstreamRoot, 'vitest.config.js'), path.join(runDir, 'vitest.config.js'));
 fs.writeFileSync(
   path.join(runDir, 'package.json'),
@@ -59,7 +84,7 @@ export async function loadInjectModules() {
   await import('../../src/content/inject.js');
 }
 export async function loadMinimalModules() {
-${imports(['utils/key-maps.js', 'styles/controller-css-defaults.js', 'utils/constants.js', 'utils/logger.js', 'core/storage-manager.js', 'core/settings.js'])}
+${imports(scripts.slice(0, scripts.indexOf('utils/constants.js') + 1).concat(['utils/logger.js', 'core/storage-manager.js', 'core/settings.js']))}
 }
 `
 );

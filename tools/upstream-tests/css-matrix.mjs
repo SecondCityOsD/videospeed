@@ -20,6 +20,9 @@ const { window } = dom;
 const ctx = dom.getInternalVMContext();
 for (const rel of [
   'utils/key-maps.js',
+  'utils/messages.js',
+  'utils/site-pattern.js',
+  'utils/runtime-settings.js',
   'styles/controller-css-defaults.js',
   'utils/constants.js',
   'utils/logger.js',

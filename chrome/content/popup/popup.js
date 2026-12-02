@@ -1,6 +1,6 @@
 /**
  * Video Speed Controller — Popup (XUL, UXP/chrome context)
- * Tracks upstream 0.11.1 src/ui/popup/popup.js.
+ * Tracks upstream 0.11.2 src/ui/popup/popup.js.
  */
 
 Components.utils.import("chrome://videospeed-modules/content/VSCPrefs.jsm");
@@ -25,6 +25,9 @@ function sendToContent(message) {
 }
 
 window.addEventListener("load", function() {
+  // Published by utils/messages.js (popup.xul loads it first).
+  var MESSAGE_TYPES = window.VSC.MESSAGE_TYPES;
+
   initializeSpeedControls();
 
   document.getElementById("config").addEventListener("command", function() {
@@ -144,24 +147,24 @@ window.addEventListener("load", function() {
   function initializeSpeedControls() {
     document.getElementById("speed-decrease").addEventListener("command", function() {
       var delta = parseFloat(this.getAttribute("delta"));
-      sendToContent({ type: "VSC_ADJUST_SPEED", payload: { delta: delta } });
+      sendToContent({ type: MESSAGE_TYPES.ADJUST_SPEED, payload: { delta: delta } });
     });
 
     document.getElementById("speed-increase").addEventListener("command", function() {
       var delta = parseFloat(this.getAttribute("delta"));
-      sendToContent({ type: "VSC_ADJUST_SPEED", payload: { delta: delta } });
+      sendToContent({ type: MESSAGE_TYPES.ADJUST_SPEED, payload: { delta: delta } });
     });
 
     document.getElementById("speed-reset").addEventListener("command", function() {
       var preferredSpeed = parseFloat(this.getAttribute("label"));
-      sendToContent({ type: "VSC_SET_SPEED", payload: { speed: preferredSpeed } });
+      sendToContent({ type: MESSAGE_TYPES.SET_SPEED, payload: { speed: preferredSpeed } });
     });
 
     var presetBtns = document.querySelectorAll(".preset-btn");
     Array.prototype.forEach.call(presetBtns, function(btn) {
       btn.addEventListener("command", function() {
         var speed = parseFloat(this.getAttribute("speed"));
-        sendToContent({ type: "VSC_SET_SPEED", payload: { speed: speed } });
+        sendToContent({ type: MESSAGE_TYPES.SET_SPEED, payload: { speed: speed } });
       });
     });
   }

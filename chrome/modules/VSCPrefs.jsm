@@ -83,8 +83,9 @@ var VSCPrefs = {
     // content-save bug pre-stringified objects before VSCPrefs.set re-encoded
     // them, so keyBindings could be stored as JSON.stringify(JSON.stringify(x)).
     // A single parse then yields a string — parse once more to recover it.
-    // An empty siteRules pref means "absent" (null), as an unset key does in
-    // upstream's storage: the legacy blacklist is consulted only then.
+    // An empty siteRules pref (its default) means "absent" (null), as an
+    // unset key does in upstream's storage: the legacy blacklist, else the
+    // default rules apply then (site-pattern.js selectSiteRules).
     this.JSON_KEYS.forEach(function(key) {
       if (key === "siteRules" && !settings[key]) {
         settings[key] = null;
@@ -181,7 +182,10 @@ var VSCPrefs = {
   /**
    * Storage migrations, once per application session. Upstream runs the same
    * steps from background.js on install/update (migrateConfig,
-   * migrateKeyBindingsV2) and from settings.load() (blacklist → siteRules).
+   * migrateKeyBindingsV2). A legacy blacklist is not converted: as upstream,
+   * it is read as disabled site rules while no siteRules are saved
+   * (site-pattern.js selectSiteRules), and the settings page saves it as
+   * siteRules the next time the user saves.
    */
   migrate: function() {
     if (this._migrated) return;
@@ -193,32 +197,10 @@ var VSCPrefs = {
     });
 
     try {
-      this.migrateBlacklist();
-    } catch(e) {
-      Cu.reportError("VSC: blacklist migration failed: " + e);
-    }
-    try {
       this.migrateKeyBindingsV2();
     } catch(e) {
       Cu.reportError("VSC: key binding migration failed: " + e);
     }
-  },
-
-  /**
-   * Legacy blacklist → siteRules (one-shot). Only a blacklist the user
-   * customized is migrated; an untouched one leaves the default siteRules in
-   * place. The blacklist itself is kept, as upstream keeps it.
-   */
-  migrateBlacklist: function() {
-    var b = this.branch;
-    if (b.prefHasUserValue("siteRules") || !b.prefHasUserValue("blacklist")) return;
-    var regStrip = /^[\r\t\f\v ]+|[\r\t\f\v ]+$/gm;
-    var rules = b.getCharPref("blacklist")
-      .split("\n")
-      .map(function(line) { return line.replace(regStrip, ""); })
-      .filter(Boolean)
-      .map(function(pattern) { return { pattern: pattern, enabled: false, speed: null }; });
-    this.set("siteRules", rules);
   },
 
   /**

@@ -12,6 +12,9 @@
        chrome-storage.js (the chrome.storage shim) must precede
        storage-manager.js, which picks its backend when it loads. -->
   <script type="application/javascript" src="resource://videospeed/utils/key-maps.js"/>
+  <script type="application/javascript" src="resource://videospeed/utils/messages.js"/>
+  <script type="application/javascript" src="resource://videospeed/utils/site-pattern.js"/>
+  <script type="application/javascript" src="resource://videospeed/utils/runtime-settings.js"/>
   <script type="application/javascript" src="resource://videospeed/styles/controller-css-defaults.js"/>
   <script type="application/javascript" src="resource://videospeed/utils/constants.js"/>
   <script type="application/javascript" src="resource://videospeed/utils/logger.js"/>

@@ -19,7 +19,7 @@
 // be error-prone to transcribe) or { every, to, count } (replace every
 // occurrence of `every`, which must occur exactly `count` times — for a
 // repeated idiom). Edits apply in order, each to the result of the previous.
-// Default upstream tree: ../videospeed-0.11.1/src next to this repository.
+// Default upstream tree: ../videospeed-0.11.2/src next to this repository.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -346,6 +346,7 @@ window.VSC.ControllerVisibility = ControllerVisibility;`,
       ['export function displayKeyFromCode', 'function displayKeyFromCode'],
       ['export const PREDEFINED_ACTIONS', 'const PREDEFINED_ACTIONS'],
       ['export const DEFAULT_BINDINGS', 'const DEFAULT_BINDINGS'],
+      ['export function defaultKeyBindings()', 'function defaultKeyBindings()'],
       [
         `export const BLACKLISTED_CODES = new Set([`,
         `const BLACKLISTED_CODES = new Set([`,
@@ -356,51 +357,197 @@ window.VSC.ControllerVisibility = ControllerVisibility;`,
         `  'ScrollLock',
 ]);
 
-// UXP: stands in for upstream's ES module exports (constants.js reads these).
+// UXP: stands in for upstream's ES module exports (constants.js and
+// runtime-settings.js read these).
 window.VSC = window.VSC || {};
 window.VSC.PREDEFINED_CODE_MAP = PREDEFINED_CODE_MAP;
 window.VSC.KEYCODE_TO_CODE = KEYCODE_TO_CODE;
 window.VSC.displayKeyFromCode = displayKeyFromCode;
 window.VSC.PREDEFINED_ACTIONS = PREDEFINED_ACTIONS;
 window.VSC.DEFAULT_BINDINGS = DEFAULT_BINDINGS;
+window.VSC.defaultKeyBindings = defaultKeyBindings;
 window.VSC.BLACKLISTED_CODES = BLACKLISTED_CODES;`,
+      ],
+    ],
+  },
+
+  // The three modules below are pure, so overlay.js also loads them into a
+  // chrome-side scope and runs the content bridge's half of the settings
+  // contract on upstream's own code (docs/settings-trust-boundary.md).
+  'utils/messages.js': {
+    anchor: 'const MESSAGE_TYPES = Object.freeze({',
+    edits: [
+      [
+        ' * script. Pure ES module, shared by the popup, the bridge, and the page.',
+        ` * script. Pure ES module, shared by the popup, the bridge, and the page.
+ * UXP: a classic script — the exports are published on window.VSC at the end
+ * of this file; overlay.js (the bridge) and popup.xul load it too.`,
+      ],
+      ['export const MESSAGE_TYPES', 'const MESSAGE_TYPES'],
+      ['export function readCommand', 'function readCommand'],
+      ['  const type = request?.type;', '  const type = request != null ? request.type : undefined;'],
+      [
+        "  if (typeof type !== 'string' || !Object.hasOwn(COMMAND_PAYLOADS, type)) {",
+        `  // UXP: Object.hasOwn (ES2022) is newer than Pale Moon 28's engine.
+  if (
+    typeof type !== 'string' ||
+    !Object.prototype.hasOwnProperty.call(COMMAND_PAYLOADS, type)
+  ) {`,
+      ],
+      [
+        '  const value = request.payload?.[field];',
+        '  const value = request.payload != null ? request.payload[field] : undefined;',
+      ],
+      [
+        `    ? { type, payload: { [field]: value } }
+    : null;
+}`,
+        `    ? { type, payload: { [field]: value } }
+    : null;
+}
+
+// UXP: stands in for upstream's ES module exports.
+window.VSC = window.VSC || {};
+window.VSC.MESSAGE_TYPES = MESSAGE_TYPES;
+window.VSC.readCommand = readCommand;`,
+      ],
+    ],
+  },
+
+  'utils/site-pattern.js': {
+    anchor: 'const regStrip = ',
+    edits: [
+      [
+        ' * Pure ES module — no DOM dependencies.',
+        ` * Pure ES module — no DOM dependencies.
+ * UXP: a classic script — the exports are published on window.VSC at the end
+ * of this file.`,
+      ],
+      ['export const DEFAULT_SITE_RULES', 'const DEFAULT_SITE_RULES'],
+      ['    } catch {', '    } catch (e) {'],
+      ['export function matchSiteRule', 'function matchSiteRule'],
+      [
+        "    const regexp = typeof rule?.pattern === 'string' ? compilePattern(rule.pattern) : null;",
+        `    const regexp =
+      rule != null && typeof rule.pattern === 'string' ? compilePattern(rule.pattern) : null;`,
+      ],
+      ['export function selectSiteRules', 'function selectSiteRules'],
+      [
+        `  return DEFAULT_SITE_RULES;
+}`,
+        `  return DEFAULT_SITE_RULES;
+}
+
+// UXP: stands in for upstream's ES module exports.
+window.VSC = window.VSC || {};
+window.VSC.DEFAULT_SITE_RULES = DEFAULT_SITE_RULES;
+window.VSC.matchSiteRule = matchSiteRule;
+window.VSC.selectSiteRules = selectSiteRules;`,
+      ],
+    ],
+  },
+
+  'utils/runtime-settings.js': {
+    anchor: '// UXP: upstream imports these from key-maps.js and site-pattern.js',
+    edits: [
+      [
+        ` * Pure ES module: no DOM, no chrome.*, no window.VSC. Shared by the bridge
+ * (ISOLATED world), the page script (MAIN world), and the options page.`,
+        ` * Pure ES module: no DOM, no chrome.*, no window.VSC. Shared by the bridge
+ * (ISOLATED world), the page script (MAIN world), and the options page.
+ * UXP: a classic script — imports and exports go through window.VSC; the
+ * bridge is overlay.js, which loads this file into a chrome-side scope. The
+ * page gets the whole module, bridge-only functions included (upstream's
+ * page bundle drops them): pure code over data the page is never sent.`,
+      ],
+      [
+        `import { defaultKeyBindings } from './key-maps.js';
+import { matchSiteRule, selectSiteRules } from './site-pattern.js';`,
+        `// UXP: upstream imports these from key-maps.js and site-pattern.js; the
+// fork's classic scripts publish them on window.VSC, loaded before this one.
+const { defaultKeyBindings, matchSiteRule, selectSiteRules } = window.VSC;
+
+// UXP: Object.fromEntries (ES2019) is newer than Pale Moon 28's engine. The
+// keys passed here are fixed setting and modifier names.
+const fromEntries = (entries) => {
+  const object = {};
+  for (const [key, value] of entries) {
+    object[key] = value;
+  }
+  return object;
+};`,
+      ],
+      { every: 'Object.fromEntries(', to: 'fromEntries(', count: 3 },
+      { every: 'export const ', to: 'const ', count: 4 },
+      { every: 'export function ', to: 'function ', count: 8 },
+      [
+        "    .filter((binding) => typeof binding?.action === 'string')",
+        "    .filter((binding) => binding != null && typeof binding.action === 'string')",
+      ],
+      [
+        '  return read(source[key]) ?? read(fallback);',
+        `  const value = read(source[key]);
+  return value != null ? value : read(fallback);`,
+      ],
+      ['  if (rule?.enabled === false) {', '  if (rule != null && rule.enabled === false) {'],
+      [
+        '  return { initialSpeed: normalizeSpeed(rule?.speed) ?? remembered, ...preferences };',
+        `  const ruleSpeed = normalizeSpeed(rule != null ? rule.speed : undefined);
+  return { initialSpeed: ruleSpeed != null ? ruleSpeed : remembered, ...preferences };`,
+      ],
+      [
+        `  return { initialSpeed: normalizeSpeed(received.initialSpeed), ...projectPreferences(received) };
+}`,
+        `  return { initialSpeed: normalizeSpeed(received.initialSpeed), ...projectPreferences(received) };
+}
+
+// UXP: stands in for upstream's ES module exports.
+window.VSC = window.VSC || {};
+window.VSC.SPEED_LIMITS = SPEED_LIMITS;
+window.VSC.DEFAULT_LAST_SPEED = DEFAULT_LAST_SPEED;
+window.VSC.LOG_LEVELS = LOG_LEVELS;
+window.VSC.normalizeModifiers = normalizeModifiers;
+window.VSC.PREFERENCE_DEFAULTS = PREFERENCE_DEFAULTS;
+window.VSC.readPreference = readPreference;
+window.VSC.projectPreferences = projectPreferences;
+window.VSC.preferenceChanges = preferenceChanges;
+window.VSC.normalizeSpeed = normalizeSpeed;
+window.VSC.normalizeRememberedSpeed = normalizeRememberedSpeed;
+window.VSC.resolveRuntimeSettings = resolveRuntimeSettings;
+window.VSC.normalizeRuntimeSettings = normalizeRuntimeSettings;`,
       ],
     ],
   },
 
   'utils/constants.js': {
     edits: [
-      [
-        `// Keyboard identity maps — shared with background.js (service worker context).
-// esbuild inlines these into each bundle at build time.
-import {
-  PREDEFINED_CODE_MAP,
-  KEYCODE_TO_CODE,
-  displayKeyFromCode,
-  PREDEFINED_ACTIONS,
-  BLACKLISTED_CODES,
-  DEFAULT_BINDINGS,
-} from './key-maps.js';
-import { DEFAULT_CONTROLLER_CSS } from '../styles/controller-css-defaults.js';
-
-`,
-        '',
-      ],
+      {
+        from: '// Keyboard identity maps — shared with background.js (service worker context).',
+        through: "import { DEFAULT_CONTROLLER_CSS } from '../styles/controller-css-defaults.js';\n\n",
+        to: '',
+      },
       [
         `window.VSC.Constants = {};
 `,
         `window.VSC.Constants = {};
 
-// UXP: upstream imports these from key-maps.js and controller-css-defaults.js;
-// the fork's classic scripts publish them on window.VSC, and overlay.js loads
-// both files before this one (the bundle's import evaluation order).
+// UXP: upstream imports these from key-maps.js, messages.js,
+// runtime-settings.js, site-pattern.js and controller-css-defaults.js; the
+// fork's classic scripts publish them on window.VSC, and overlay.js loads all
+// of them before this one (the bundle's import evaluation order).
 const {
   PREDEFINED_CODE_MAP,
   KEYCODE_TO_CODE,
   displayKeyFromCode,
   PREDEFINED_ACTIONS,
   BLACKLISTED_CODES,
-  DEFAULT_BINDINGS,
+  defaultKeyBindings,
+  MESSAGE_TYPES,
+  DEFAULT_LAST_SPEED,
+  LOG_LEVELS,
+  PREFERENCE_DEFAULTS,
+  SPEED_LIMITS,
+  DEFAULT_SITE_RULES,
   DEFAULT_CONTROLLER_CSS,
 } = window.VSC;
 `,
@@ -411,28 +558,26 @@ const {
   'core/settings.js': {
     edits: [
       {
-        from: '        // Match current URL against site rules to derive per-site default speed.',
-        through:
-          '              `Site rule matched: pattern="${matched.pattern}", speed=${matched.speed}`\n            );\n          }\n        }',
-        to: `        // UXP: site rules are matched in the privileged chrome layer
-        // (overlay.js): disabled sites are never injected and the page world
-        // never receives the raw rules (privacy) — here siteRules is just the
-        // default. Instead of upstream's matchSiteRule() call, the chrome side
-        // seeds an already-matched \`siteDefaultSpeed\`. (In the options page,
-        // which reads real storage, siteRules above is the user's.)
-        // Reset first: without this, siteDefaultSpeed is sticky across load()
-        // calls — invisible in production (fresh process per page load) but a
-        // real leak in any long-lived context, and load() below would seed
-        // lastSpeed from a stale rule.
-        this.settings.siteDefaultSpeed = null;
-        if (typeof storage.siteDefaultSpeed === 'number') {
-          this.settings.siteDefaultSpeed = storage.siteDefaultSpeed;
-          window.VSC.logger.info(\`Site rule matched: speed=\${storage.siteDefaultSpeed}\`);
-        }`,
+        from: 'import {\n  normalizeModifiers,',
+        through: "import { selectSiteRules } from '../utils/site-pattern.js';\n\n",
+        to: '',
       },
       [
-        "        this.settings.customCSS = storage.customCSS ?? '';",
-        "        this.settings.customCSS = (storage.customCSS != null) ? storage.customCSS : '';",
+        `window.VSC = window.VSC || {};
+`,
+        `window.VSC = window.VSC || {};
+
+// UXP: upstream imports these from runtime-settings.js and site-pattern.js;
+// the fork's classic scripts publish them on window.VSC, loaded before this
+// one.
+const {
+  normalizeModifiers,
+  normalizeRememberedSpeed,
+  normalizeRuntimeSettings,
+  projectPreferences,
+  selectSiteRules,
+} = window.VSC;
+`,
       ],
     ],
   },
@@ -1190,31 +1335,8 @@ const requestIdleCallback =
 class VideoMutationObserver {`,
       ],
       [
-        '    this.shadowObservers = new Set();',
-        `    // UXP: Map shadowRoot -> MutationObserver so stop() can disconnect them
-    // (upstream keeps only the roots, leaving their observers running after
-    // teardown).
-    this.shadowObservers = new Map();`,
-      ],
-      [
         '    if (!added && document.body?.contains(node)) {',
         '    if (!added && document.body && document.body.contains(node)) {',
-      ],
-      [
-        '    this.shadowObservers.add(shadowRoot);',
-        '    this.shadowObservers.set(shadowRoot, shadowObserver);',
-      ],
-      [
-        `    // Clean up shadow observers
-    this.shadowObservers.forEach((_shadowRoot) => {
-      // Note: We can't access the observer directly, but disconnecting the main
-      // observer should handle most cases. Shadow observers will be garbage collected.
-    });`,
-        `    // Clean up shadow observers. UXP: disconnect each one — an observer on a
-    // live shadow root is not collected while that root exists.
-    this.shadowObservers.forEach((observer) => {
-      observer.disconnect();
-    });`,
       ],
     ],
   },
@@ -1274,6 +1396,10 @@ class VideoMutationObserver {`,
       [
         `  class StorageManager {
     static errorCallback = null;
+
+    /** True in MAIN world, where the content bridge is the only way to storage. */
+    static isBridged = !hasChrome;
+
 `,
         `  class StorageManager {
 `,
@@ -1282,6 +1408,9 @@ class VideoMutationObserver {`,
         '  window.VSC.StorageManager = StorageManager;',
         `  // UXP: static class fields are below the Pale Moon syntax floor.
   StorageManager.errorCallback = null;
+
+  /** True in MAIN world, where the content bridge is the only way to storage. */
+  StorageManager.isBridged = !hasChrome;
 
   window.VSC.StorageManager = StorageManager;`,
       ],
@@ -1314,6 +1443,9 @@ class VideoMutationObserver {`,
        chrome-storage.js (the chrome.storage shim) must precede
        storage-manager.js, which picks its backend when it loads. -->
   <script type="application/javascript" src="resource://videospeed/utils/key-maps.js"/>
+  <script type="application/javascript" src="resource://videospeed/utils/messages.js"/>
+  <script type="application/javascript" src="resource://videospeed/utils/site-pattern.js"/>
+  <script type="application/javascript" src="resource://videospeed/utils/runtime-settings.js"/>
   <script type="application/javascript" src="resource://videospeed/styles/controller-css-defaults.js"/>
   <script type="application/javascript" src="resource://videospeed/utils/constants.js"/>
   <script type="application/javascript" src="resource://videospeed/utils/logger.js"/>
@@ -1769,7 +1901,7 @@ function generate(rel, upstreamText) {
 
 function main(argv) {
   let write = false;
-  let upstream = path.resolve(repoRoot, '..', 'videospeed-0.11.1', 'src');
+  let upstream = path.resolve(repoRoot, '..', 'videospeed-0.11.2', 'src');
   const only = [];
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--write') write = true;

@@ -4,6 +4,8 @@
 <window xmlns="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul"
         orient="vertical">
 
+  <!-- Upstream's popup imports MESSAGE_TYPES from messages.js. -->
+  <script type="application/javascript" src="resource://videospeed/utils/messages.js"/>
   <script type="application/x-javascript" src="popup.js"/>
 
   <!-- No flex: the box keeps its content height, which popup.js gives the

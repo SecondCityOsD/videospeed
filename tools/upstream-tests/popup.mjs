@@ -64,9 +64,16 @@ let containerHeight = 0;
 Object.defineProperty(window, 'frameElement', { configurable: true, get: () => frame });
 doc.getElementById('popup-container').getBoundingClientRect = () => ({ height: containerHeight });
 
-new vm.Script(fs.readFileSync(path.join(POPUP_DIR, 'popup.js'), 'utf8'), { filename: 'popup.js' }).runInContext(
-  dom.getInternalVMContext()
-);
+// popup.xul's scripts in document order, as the XUL window runs them:
+// resource://videospeed/ is src/ (chrome.manifest), the rest sit next to
+// popup.xul.
+for (const script of doc.querySelectorAll('script')) {
+  const src = script.getAttribute('src');
+  const file = src.startsWith('resource://videospeed/')
+    ? path.join(repoRoot, 'src', src.slice('resource://videospeed/'.length))
+    : path.join(POPUP_DIR, src);
+  new vm.Script(fs.readFileSync(file, 'utf8'), { filename: src }).runInContext(dom.getInternalVMContext());
+}
 // popup.js starts on the window's load event, which fires once.
 if (doc.readyState === 'complete') {
   window.dispatchEvent(new window.Event('load'));

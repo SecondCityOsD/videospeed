@@ -1,5 +1,5 @@
 // End-to-end smoke test through the fork's real boot path: classic scripts in
-// overlay.js order, the inline settings seed, inject.js init. A sized,
+// overlay.js order, the settings handshake, inject.js init. A sized,
 // playable <video> gets a controller; the test then drives shortcuts, site
 // resets, R/G memory, V visibility, popup messages, wheel, drag, double-click
 // reset and teardown, asserting each observable outcome.
@@ -12,7 +12,7 @@ import { repoRoot, overlayScripts, requireFromRunDir } from './lib.mjs';
 
 const { JSDOM } = requireFromRunDir('jsdom');
 
-async function boot(seed) {
+async function boot(stored) {
   const dom = new JSDOM(
     '<!doctype html><html><head></head><body><div id="p"><video id="v" src="a.mp4"></video></div></body></html>',
     { url: 'https://www.example.com/watch', runScripts: 'outside-only', pretendToBeVisual: true }
@@ -55,17 +55,20 @@ async function boot(seed) {
   }
 
   const ctx = dom.getInternalVMContext();
-  // Answer the settings handshake as overlay.js's bridge does, attaching the
-  // controller sheet first (bridge.mjs tests the real bridge). In Pale Moon
-  // that sheet is an author sheet outside the DOM; a marked <style> stands in.
+  // Answer the settings handshake as overlay.js's bridge does — the runtime
+  // settings resolved from `stored` (storage as saved) for this document —
+  // attaching the controller sheet first (bridge.mjs tests the real bridge).
+  // In Pale Moon that sheet is an author sheet outside the DOM; a marked
+  // <style> stands in.
   window.document.documentElement.addEventListener('VSC_REQUEST_SETTINGS', () => {
     const sheet = window.document.createElement('style');
     sheet.setAttribute('data-author-sheet', 'controller');
     sheet.textContent = window.VSC.controllerSheetCSS(window.location.hostname);
     window.document.head.appendChild(sheet);
+    const settings = window.VSC.resolveRuntimeSettings(stored, window.location.href);
     window.document.documentElement.dispatchEvent(
       new window.CustomEvent('VSC_SETTINGS_READY', {
-        detail: window.JSON.parse(JSON.stringify({ settings: seed, hostname: 'example.com' })),
+        detail: window.JSON.parse(JSON.stringify({ settings })),
       })
     );
   });

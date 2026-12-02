@@ -240,6 +240,18 @@ const DEFAULT_BINDINGS = Object.freeze({
   jump: { code: 'KeyJ', key: 74, keyCode: 74, displayKey: 'j', value: 0 },
 });
 
+/**
+ * A fresh list of the default bindings, one per predefined action.
+ * Callers own the result and may edit it in place.
+ */
+function defaultKeyBindings() {
+  return PREDEFINED_ACTIONS.map((action) => ({
+    action,
+    ...DEFAULT_BINDINGS[action],
+    predefined: true,
+  }));
+}
+
 /** event.code values that must not be recorded as shortcuts. */
 const BLACKLISTED_CODES = new Set([
   'Tab',
@@ -257,13 +269,15 @@ const BLACKLISTED_CODES = new Set([
   'ScrollLock',
 ]);
 
-// UXP: stands in for upstream's ES module exports (constants.js reads these).
+// UXP: stands in for upstream's ES module exports (constants.js and
+// runtime-settings.js read these).
 window.VSC = window.VSC || {};
 window.VSC.PREDEFINED_CODE_MAP = PREDEFINED_CODE_MAP;
 window.VSC.KEYCODE_TO_CODE = KEYCODE_TO_CODE;
 window.VSC.displayKeyFromCode = displayKeyFromCode;
 window.VSC.PREDEFINED_ACTIONS = PREDEFINED_ACTIONS;
 window.VSC.DEFAULT_BINDINGS = DEFAULT_BINDINGS;
+window.VSC.defaultKeyBindings = defaultKeyBindings;
 window.VSC.BLACKLISTED_CODES = BLACKLISTED_CODES;
 
 })();

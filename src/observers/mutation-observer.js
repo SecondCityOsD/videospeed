@@ -27,9 +27,6 @@ class VideoMutationObserver {
     this.onVideoRemoved = onVideoRemoved;
     this.mediaObserver = mediaObserver;
     this.observer = null;
-    // UXP: Map shadowRoot -> MutationObserver so stop() can disconnect them
-    // (upstream keeps only the roots, leaving their observers running after
-    // teardown).
     this.shadowObservers = new Map();
   }
 
@@ -303,11 +300,10 @@ class VideoMutationObserver {
       this.observer = null;
     }
 
-    // Clean up shadow observers. UXP: disconnect each one — an observer on a
-    // live shadow root is not collected while that root exists.
-    this.shadowObservers.forEach((observer) => {
-      observer.disconnect();
-    });
+    // Clean up shadow observers
+    for (const shadowObserver of this.shadowObservers.values()) {
+      shadowObserver.disconnect();
+    }
     this.shadowObservers.clear();
 
     window.VSC.logger.debug('Video mutation observer stopped');

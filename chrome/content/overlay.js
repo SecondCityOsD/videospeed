@@ -4,7 +4,7 @@ Components.utils.import("resource://gre/modules/Services.jsm");
 Components.utils.import("chrome://videospeed-modules/content/VSCPrefs.jsm");
 
 /**
- * Chrome-side half of the extension: the UXP counterpart of upstream 0.11.1's
+ * Chrome-side half of the extension: the UXP counterpart of upstream 0.11.2's
  * background.js (toolbar icon, settings migration) and
  * entries/content-bridge.js (the per-document settings bridge).
  *
@@ -12,22 +12,29 @@ Components.utils.import("chrome://videospeed-modules/content/VSCPrefs.jsm");
  * a bridge object is registered and the page scripts are injected. The page
  * half (src/core/storage-manager.js) then talks to that bridge exactly as it
  * talks to upstream's ISOLATED-world bridge — CustomEvents on the document
- * element:
- *   VSC_REQUEST_SETTINGS  page → chrome   answered with VSC_SETTINGS_READY
- *                                         ({settings, hostname} or {abort})
- *   VSC_WRITE_STORAGE     page → chrome   only lastSpeed, clamped
- *   VSC_STORAGE_CHANGED   chrome → page   live pref changes
- *   VSC_MESSAGE           chrome → page   popup commands and VSC_TEARDOWN
+ * element, under upstream's settings contract
+ * (docs/settings-trust-boundary.md):
+ *   VSC_REQUEST_SETTINGS  page → chrome   answered once with VSC_SETTINGS_READY:
+ *                                         {settings} (the document's runtime
+ *                                         settings) or {abort: true}
+ *   VSC_WRITE_STORAGE     page → chrome   a speed to remember; stored only
+ *                                         while rememberSpeed is on
+ *   VSC_STORAGE_CHANGED   chrome → page   runtime preferences that changed
+ *   VSC_MESSAGE           chrome → page   popup commands, rebuilt from their
+ *                                         known fields; VSC_TEARDOWN
+ * Every payload is built by upstream's own runtime-settings.js and
+ * messages.js, loaded here into a chrome-side scope (see "Upstream modules").
  *
  * UXP differences from upstream's bridge:
  *   - Trust decisions run before injection: a disabled document gets no page
  *     scripts at all (upstream injects and the bridge aborts).
- *   - Site rules are resolved here and never reach the page; the page gets an
- *     already-matched `siteDefaultSpeed` instead of the raw `siteRules`.
  *   - The bridge registry is a chrome-side WeakMap, invisible to the page.
  *   - The controller CSS is attached here, as author sheets the page cannot
  *     touch (see "Controller sheets") — upstream's manifest CSS and adopted
  *     stylesheets are out of the page's reach, too.
+ *   - Preference changes that land together (one settings save) reach the page
+ *     as one VSC_STORAGE_CHANGED, as one chrome.storage call does upstream:
+ *     prefs notify one key at a time, so the relay waits for the batch.
  */
 var VideoSpeedOverlay = {
 
@@ -37,13 +44,15 @@ var VideoSpeedOverlay = {
   // This list is the single source of truth for shipped page scripts:
   // build-xpi.ps1 / build.sh refuse to build unless it matches the .js files
   // under src/ exactly (no missing entries, no unlisted files).
-  // Order mirrors upstream 0.11.1's src/entries/inject-entry.js, minus files
-  // the fork does not ship: utils/site-pattern.js (site rules are resolved in
-  // chrome) and ui/vsc-controller-element.js (a comment-only file).
+  // Order mirrors upstream 0.11.2's src/entries/inject-entry.js, minus
+  // ui/vsc-controller-element.js (a comment-only file).
   _contentScripts: [
-    // constants.js reads both of these from window.VSC (upstream imports
-    // them, so the bundle evaluates them first too).
+    // constants.js reads these five from window.VSC (upstream imports them,
+    // so the bundle evaluates them first too, in this order).
     "utils/key-maps.js",
+    "utils/messages.js",
+    "utils/site-pattern.js",
+    "utils/runtime-settings.js",
     "styles/controller-css-defaults.js",
     "utils/constants.js",
     "utils/logger.js",
@@ -85,13 +94,14 @@ var VideoSpeedOverlay = {
   // Upstream manifest content_scripts.exclude_matches: never injected.
   _EXCLUDED_URL: /^https:\/\/(hangouts|meet)\.google\.com\//,
 
-  // Page → chrome write validation (constants.js SPEED_LIMITS).
-  _SPEED_MIN: 0.07,
-  _SPEED_MAX: 16,
-
   // Content document → bridge state. Weak: a navigated-away document and its
   // bridge are collected together. Doubles as the double-injection guard.
   _bridges: new WeakMap(),
+
+  // Storage as of the last relay (_relayPreferenceChanges diffs against it),
+  // and whether a relay is already scheduled for the current batch.
+  _stored: null,
+  _relayPending: false,
 
   init: function() {
     this._ensureToolbarButton();
@@ -104,8 +114,9 @@ var VideoSpeedOverlay = {
     // ready.
     gBrowser.addEventListener("DOMContentLoaded", this, false);
 
-    // Live settings: relay every extensions.videospeed.* change to the
-    // bridges of already-open documents.
+    // Live settings: relay extensions.videospeed.* changes to the bridges of
+    // already-open documents. The relay diffs against this copy of storage.
+    this._stored = this._readStored();
     this._prefObserver = VSCPrefs.addObserver(this._onPrefChanged.bind(this));
 
     this.updateIcon(this._readSettings().enabled !== false);
@@ -134,71 +145,44 @@ var VideoSpeedOverlay = {
     }
   },
 
-  // --- Site rules (ES5 port of upstream src/utils/site-pattern.js) ---------
-
-  // Compile a site-rule / blacklist pattern into a RegExp. Supports:
-  //   /regex/flags  → regex literal
-  //   domain.tld    → domain-boundary match  (^|.|//)domain\.tld(/|:|$)
-  //   anything else → escaped substring match
-  _compilePattern: function(raw) {
-    var regStrip = /^[\r\t\f\v ]+|[\r\t\f\v ]+$/gm;
-    var regEndsWithFlags = /\/(?!.*(.).*\1)[gimsuy]*$/;
-    var pattern = String(raw == null ? "" : raw).replace(regStrip, "");
-    if (!pattern.length) return null;
-
-    if (pattern.charAt(0) === "/") {
-      try {
-        var parts = pattern.split("/");
-        if (parts.length < 3) return null;
-        var hasFlags = regEndsWithFlags.test(pattern);
-        var flags = hasFlags ? parts.pop() : "";
-        var regex = parts.slice(1, hasFlags ? undefined : -1).join("/");
-        if (!regex) return null;
-        return new RegExp(regex, flags);
-      } catch(e) {
-        return null;
-      }
+  // Storage as upstream's bridge reads it (chrome.storage.sync.get(null)):
+  // only keys with a saved value. Null when the read fails, which answers
+  // every document with {abort}, as a failed startup read does upstream.
+  _readStored: function() {
+    try {
+      return VSCPrefs.getStored();
+    } catch(e) {
+      Components.utils.reportError("VSC: reading settings failed: " + e);
+      return null;
     }
-
-    var escaped = pattern.replace(/[|\\{}()[\]^$+*?.]/g, "\\$&");
-    var looksLikeDomain = pattern.indexOf(".") !== -1 && pattern.indexOf("/") === -1;
-    if (looksLikeDomain) {
-      return new RegExp("(^|\\.|//)" + escaped + "(\\/|:|$)");
-    }
-    return new RegExp(escaped);
   },
 
-  // First rule whose pattern matches `href`, or null (upstream matchSiteRule).
-  _matchSiteRule: function(rules, href) {
-    if (!rules || !rules.length) return null;
-    for (var i = 0; i < rules.length; i++) {
-      var rule = rules[i];
-      var rx = this._compilePattern((rule && rule.pattern) || "");
-      if (rx && rx.test(href)) return rule;
-    }
-    return null;
-  },
+  // --- Upstream modules --------------------------------------------------
+  // The bridge runs upstream's own settings contract: the shipped pure modules
+  // and the controller CSS builders, loaded once into a chrome-side scope,
+  // where they publish on scope.window.VSC as they do in the page. Their text
+  // is the extension's own and never comes from the page.
 
-  // Upstream's bridge: the legacy newline-separated blacklist is consulted
-  // only before migration has created siteRules; otherwise the first
-  // matching site rule decides, and `enabled: false` disables the site.
-  _isSiteDisabled: function(settings, href) {
-    if (!settings.siteRules && settings.blacklist) {
-      var lines = String(settings.blacklist).split("\n");
-      var legacy = [];
-      for (var i = 0; i < lines.length; i++) {
-        legacy.push({ pattern: lines[i] });
-      }
-      if (this._matchSiteRule(legacy, href)) return true;
-    }
-    var match = this._matchSiteRule(settings.siteRules, href);
-    return !!(match && match.enabled === false);
-  },
+  _MODULES: [
+    "utils/key-maps.js",
+    "utils/messages.js",
+    "utils/site-pattern.js",
+    "utils/runtime-settings.js",
+    "styles/controller-css-defaults.js"
+  ],
 
-  // The matching rule's speed — the page's initial authority (settings.js).
-  _siteRuleSpeed: function(settings, href) {
-    var match = this._matchSiteRule(settings.siteRules, href);
-    return (match && match.speed !== null && match.speed !== undefined) ? match.speed : null;
+  _vsc: null,
+
+  _modules: function() {
+    if (!this._vsc) {
+      var scope = { window: {} };
+      this._MODULES.forEach(function(scriptPath) {
+        Services.scriptloader.loadSubScript(
+          "resource://videospeed/" + scriptPath, scope, "UTF-8");
+      });
+      this._vsc = scope.window.VSC;
+    }
+    return this._vsc;
   },
 
   // --- Injection ---------------------------------------------------------
@@ -251,9 +235,9 @@ var VideoSpeedOverlay = {
     if (this._EXCLUDED_URL.test(href)) return;
 
     // Where upstream's bridge would answer {abort}, inject nothing at all:
-    // the page world never sees window.VSC or the user's site rules.
-    var settings = this._readSettings();
-    if (settings.enabled === false || this._isSiteDisabled(settings, href)) return;
+    // the page world never sees window.VSC.
+    var stored = this._readStored();
+    if (!stored || !this._modules().resolveRuntimeSettings(stored, href)) return;
 
     // `root` is the element both sides talk on for this document's life, even
     // if the page later swaps in another <html> (upstream's bridge and page
@@ -313,47 +297,42 @@ var VideoSpeedOverlay = {
     }
   },
 
+  // Upstream's VSC_REQUEST_SETTINGS handler: the document's runtime settings
+  // (the first matching rule's speed or the remembered one, and the nine
+  // runtime preferences), resolved once from the latest state against the
+  // document's own URL — rule edits after this take effect on the next load —
+  // or {abort: true} when VSC is off here.
   _answerSettingsRequest: function(bridge) {
-    var settings = this._readSettings();
-    var href = bridge.doc.location.href;
-    if (bridge.disabledForDocument || settings.enabled === false ||
-        this._isSiteDisabled(settings, href)) {
+    var stored = this._readStored();
+    var settings = (stored && !bridge.disabledForDocument)
+      ? this._modules().resolveRuntimeSettings(stored, bridge.doc.location.href)
+      : null;
+    if (!settings) {
       this._dispatch(bridge, "VSC_SETTINGS_READY", { abort: true });
       return;
     }
 
-    // Upstream sends chrome.storage.sync.get(null) — stored keys only; the
-    // page fills the rest from DEFAULT_SETTINGS (storage-manager.js). It
-    // strips `enabled` and the legacy `blacklist`; the fork also strips
-    // `siteRules` (privacy) and sends the resolved rule speed instead.
-    var stored = VSCPrefs.getStored();
-    var publicSettings = {};
-    for (var key in stored) {
-      if (key === "enabled" || key === "blacklist" || key === "siteRules") continue;
-      publicSettings[key] = stored[key];
-    }
-    var speed = this._siteRuleSpeed(settings, href);
-    if (speed !== null) {
-      publicSettings.siteDefaultSpeed = speed;
-    }
-
     bridge.active = true;
     // Upstream's initialize() injects the controller CSS once settings load.
-    this._loadSheets(bridge, settings);
-    this._dispatch(bridge, "VSC_SETTINGS_READY", {
-      settings: publicSettings,
-      hostname: bridge.doc.location.hostname.replace(/^www\./, ""),
-    });
+    this._loadSheets(bridge, settings.customCSS);
+    this._dispatch(bridge, "VSC_SETTINGS_READY", { settings: settings });
   },
 
-  // Only lastSpeed can cross from the page into extension storage.
+  // The one thing a page may ask storage to do: remember a speed. The page
+  // cannot grant itself that; the user's own setting, as stored, decides.
   _onWriteStorage: function(bridge, event) {
-    if (!bridge.active) return;
-    var data = event.detail;
-    if (!data || typeof data !== "object") return;
-    var speed = data.lastSpeed;
-    if (typeof speed === "number" && isFinite(speed)) {
-      VSCPrefs.set("lastSpeed", Math.min(Math.max(speed, this._SPEED_MIN), this._SPEED_MAX));
+    var modules = this._modules();
+    var stored = this._readStored();
+    if (!bridge.active || !stored || !modules.readPreference(stored, "rememberSpeed")) return;
+
+    var detail = event.detail;
+    var lastSpeed = modules.normalizeRememberedSpeed(detail != null ? detail.lastSpeed : undefined);
+    if (lastSpeed === null) return;
+
+    try {
+      VSCPrefs.set("lastSpeed", lastSpeed);
+    } catch(e) {
+      Components.utils.reportError("VSC: could not remember speed: " + e);
     }
   },
 
@@ -366,18 +345,6 @@ var VideoSpeedOverlay = {
   // sweeps every <style> — and page CSP does not govern it. The text comes
   // from the extension's own src/styles/controller-css-defaults.js and the
   // user's customCSS pref, never from anything the page sends.
-
-  _cssBuilders: null,
-
-  _css: function() {
-    if (!this._cssBuilders) {
-      var scope = { window: {} };
-      Services.scriptloader.loadSubScript(
-        "resource://videospeed/styles/controller-css-defaults.js", scope, "UTF-8");
-      this._cssBuilders = scope.window.VSC;
-    }
-    return this._cssBuilders;
-  },
 
   _windowUtils: function(bridge) {
     return bridge.win.QueryInterface(Components.interfaces.nsIInterfaceRequestor)
@@ -408,14 +375,14 @@ var VideoSpeedOverlay = {
 
   // Upstream injectControllerCSS(): the controller sheet (inner controller
   // CSS + host and site rules for this host), then the user's custom sheet.
-  _loadSheets: function(bridge, settings) {
+  _loadSheets: function(bridge, customCSS) {
     if (bridge.sheets) return;
     bridge.sheets = {
       controller: this._addSheet(bridge,
-        this._css().controllerSheetCSS(bridge.doc.location.hostname)),
+        this._modules().controllerSheetCSS(bridge.doc.location.hostname)),
       custom: null,
     };
-    this._setCustomSheet(bridge, settings.customCSS);
+    this._setCustomSheet(bridge, customCSS);
   },
 
   // Upstream setupCSSLiveUpdates(): replace the custom sheet. A newly loaded
@@ -424,7 +391,7 @@ var VideoSpeedOverlay = {
     if (!bridge.sheets) return;
     this._removeSheet(bridge, bridge.sheets.custom);
     bridge.sheets.custom = null;
-    var css = this._css().customSheetCSS(customCSS);
+    var css = this._modules().customSheetCSS(customCSS);
     if (css) {
       bridge.sheets.custom = this._addSheet(bridge, css);
     }
@@ -461,53 +428,69 @@ var VideoSpeedOverlay = {
 
   _onPrefChanged: function(prefKey) {
     var self = this;
-    var settings = this._readSettings();
 
+    // The enabled pref only ever flips between true and false, so every
+    // change has a disabled side: as upstream, any disabled state makes the
+    // document reload-only from here on (#1527), and a disable also tears
+    // down what is already running.
     if (prefKey === "enabled") {
-      var enabled = settings.enabled !== false;
+      var enabled = this._readSettings().enabled !== false;
       this.updateIcon(enabled);
       this._forEachBridge(function(bridge) {
-        // Any disabled state makes this document reload-only from here on
-        // (#1527); a disable also tears down what is already running.
         bridge.disabledForDocument = true;
         if (!enabled) {
           bridge.active = false;
-          self._dispatch(bridge, "VSC_MESSAGE", { type: "VSC_TEARDOWN" });
+          self._dispatch(bridge, "VSC_MESSAGE", { type: self._modules().MESSAGE_TYPES.TEARDOWN });
           self._removeSheets(bridge);
         }
       });
-      return;
     }
 
-    // Never relayed: the legacy blacklist (upstream) and the raw site rules
-    // (UXP privacy). Keys outside the settings schema have nothing to relay.
-    if (prefKey === "blacklist" || prefKey === "siteRules" || !(prefKey in settings)) return;
-
-    // Upstream's setupCSSLiveUpdates(), done here with the sheets.
-    if (prefKey === "customCSS") {
-      this._forEachBridge(function(bridge) {
-        if (bridge.active) {
-          self._setCustomSheet(bridge, settings.customCSS);
-        }
-      });
+    // Prefs notify one key at a time, and a settings save sets several. Relay
+    // once the whole batch has landed, as upstream's bridge hears one
+    // onChanged per chrome.storage call.
+    if (!this._relayPending) {
+      this._relayPending = true;
+      setTimeout(function() {
+        self._relayPreferenceChanges();
+      }, 0);
     }
+  },
 
-    var changes = {};
-    changes[prefKey] = { newValue: settings[prefKey] };
+  // The page hears about a change only if it alters a runtime preference,
+  // and then only that preference's new canonical value (upstream's
+  // preferenceChanges); site rules, the blacklist, `enabled` and the
+  // remembered speed never cross.
+  _relayPreferenceChanges: function() {
+    this._relayPending = false;
+    var before = this._stored;
+    var after = this._stored = this._readStored();
+    if (!before || !after) return;
+
+    var changes = this._modules().preferenceChanges(before, after);
+    if (!changes) return;
+
+    var self = this;
     this._forEachBridge(function(bridge) {
-      if (bridge.active) {
-        self._dispatch(bridge, "VSC_STORAGE_CHANGED", changes);
+      if (!bridge.active) return;
+      // Upstream's setupCSSLiveUpdates(), done here with the sheets.
+      if (changes.customCSS) {
+        self._setCustomSheet(bridge, changes.customCSS.newValue);
       }
+      self._dispatch(bridge, "VSC_STORAGE_CHANGED", changes);
     });
   },
 
   // Popup commands reach every active bridge in the selected tab, in every
-  // frame (upstream: chrome.tabs.sendMessage → all frames' bridges).
+  // frame (upstream: chrome.tabs.sendMessage → all frames' bridges), rebuilt
+  // from their known fields — a malformed one goes nowhere.
   sendToSelectedTab: function(message) {
+    var command = this._modules().readCommand(message);
+    if (!command) return;
     var self = this;
     this._forEachBridgeIn(gBrowser.selectedBrowser.contentWindow, function(bridge) {
       if (bridge.active) {
-        self._dispatch(bridge, "VSC_MESSAGE", message);
+        self._dispatch(bridge, "VSC_MESSAGE", command);
       }
     });
   },

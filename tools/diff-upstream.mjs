@@ -9,7 +9,7 @@
 //
 //   node tools/diff-upstream.mjs [<upstream-src>] [<fork-src>]
 //
-// Defaults: ../videospeed-0.11.1/src next to this repository, and ./src.
+// Defaults: ../videospeed-0.11.2/src next to this repository, and ./src.
 // Exits non-zero on any divergence. Takes ~20 s.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -17,7 +17,7 @@ import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const UP = path.resolve(process.argv[2] || path.join(repoRoot, '..', 'videospeed-0.11.1', 'src'));
+const UP = path.resolve(process.argv[2] || path.join(repoRoot, '..', 'videospeed-0.11.2', 'src'));
 const FORK = path.resolve(process.argv[3] || path.join(repoRoot, 'src'));
 const FILES = [
   'core/arbiter.js',

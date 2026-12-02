@@ -10,7 +10,7 @@ export const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)
 
 /** Upstream checkout the tests come from (override: VSC_UPSTREAM). */
 export const upstreamRoot = path.resolve(
-  process.env.VSC_UPSTREAM || path.join(repoRoot, '..', 'videospeed-0.11.1')
+  process.env.VSC_UPSTREAM || path.join(repoRoot, '..', 'videospeed-0.11.2')
 );
 
 /**
@@ -21,7 +21,10 @@ export const runDir = path.resolve(
   process.env.VSC_TEST_RUN_DIR || path.join(os.tmpdir(), 'vsc-uxp-upstream-tests')
 );
 
-/** Test dependencies, pinned to upstream 0.11.1's package-lock.json. */
+/**
+ * Test dependencies, as upstream 0.11.1's package-lock.json pinned them
+ * (0.11.2's lock moves vitest to 4.1.12, also within its ^4.1.10 range).
+ */
 export const PINNED = { vitest: '4.1.10', jsdom: '30.0.1' };
 
 export const INSTALL_HINT =

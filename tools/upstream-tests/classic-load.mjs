@@ -48,8 +48,9 @@ const lexical = new vm.Script(
   `[${[...declared].map((n) => `typeof ${n} !== 'undefined' ? '${n}' : null`).join(',')}].filter(Boolean)`
 ).runInContext(ctx);
 const added = Object.getOwnPropertyNames(window).filter((k) => !before.has(k));
-// The page globals upstream's own bundle creates; anything else is a fork leak.
-const UPSTREAM_GLOBALS = ['VSC', 'VSC_controller', 'VSC_settings', 'vscDebugHelper'];
+// The page globals upstream's own bundle creates (0.11.2 dropped
+// VSC_settings); anything else is a fork leak.
+const UPSTREAM_GLOBALS = ['VSC', 'VSC_controller', 'vscDebugHelper'];
 const extra = added.filter((k) => !UPSTREAM_GLOBALS.includes(k));
 
 console.log(`loaded ${scripts.length} scripts; load errors: ${errors.length}`);

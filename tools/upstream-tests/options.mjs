@@ -187,6 +187,22 @@ const DEFAULTS = await (async () => {
   again.window.close();
 }
 
+// --- 2b. Legacy blacklist and saved rule lists (upstream selectSiteRules) ------------
+{
+  const blacklist = 'foo.com\n  /bar\\.net/i  \n';
+  const p = await openOptions({ blacklist });
+  expect('a legacy blacklist, with no siteRules saved, renders as disabled rules', p.rules(), [['foo.com', true, ''], ['/bar\\.net/i', true, '']]);
+  await p.click(p.$('#save'));
+  expect('…is saved as siteRules on the next save, and the blacklist key stays', [p.prefs.VSCPrefs.getAll().siteRules, p.prefs.user.get('blacklist')], [[{ pattern: 'foo.com', enabled: false, speed: null }, { pattern: '/bar\\.net/i', enabled: false, speed: null }], blacklist]);
+  const none = await openOptions({ blacklist, siteRules: '[]' });
+  expect('a saved empty list renders no rules (neither the blacklist nor the defaults)', none.rules(), []);
+  const fresh = await openOptions();
+  await fresh.click(fresh.$('#save'));
+  expect('saving the default rules keeps them saved (never the empty pref default)', [fresh.prefs.user.has('siteRules'), fresh.prefs.VSCPrefs.getAll().siteRules.map((r) => r.pattern)], [true, ['imgur.com', 'teams.microsoft.com', 'meet.google.com']]);
+  expect('no page errors with legacy and saved rule lists', [...p.errors, ...none.errors, ...fresh.errors], []);
+  for (const page of [p, none, fresh]) page.window.close();
+}
+
 // --- 3. Shortcut recording -------------------------------------------------------
 {
   const p = await openOptions();
