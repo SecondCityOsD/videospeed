@@ -6,7 +6,7 @@ extension's behavior usually belong upstream first, in
 follows upstream releases.
 
 1. Fork <https://github.com/SecondCityOsD/videospeed>, clone it, and check out
-   the matching upstream release next to it as `../videospeed-0.11.1`.
+   the matching upstream release next to it as `../videospeed-0.11.2`.
 2. Make your change. Files generated from upstream (everything under `src/`
    except `ui/shadow-dom.js` and `styles/controller-css-defaults.js`, and the
    settings page in `chrome/content/options/` except `chrome-storage.js`) are

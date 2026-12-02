@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.11.2
+
+Now based on upstream [Video Speed Controller 0.11.2](https://github.com/igrigorik/videospeed).
+
+#### Fixes / changes
+
+- Pages get only what they run on: the speed to start at and the controller preferences; a page can save a speed only while "Remember playback speed" is on (upstream's settings hardening)
+- Toolbar panel commands are rebuilt before they reach a page; speed buttons pressed while a page is still starting no longer raise an error
+- Saving exactly the default site rules no longer brings back, at the next start, sites disabled in older versions
+- Settings saved together reach open pages as one change
+
+#### Commits history since last version
+
+- https://github.com/SecondCityOsD/videospeed/compare/videospeed0.11.1...videospeed0.11.2
+
 ## 0.11.1
 
 Now based on upstream [Video Speed Controller 0.11.1](https://github.com/igrigorik/videospeed).

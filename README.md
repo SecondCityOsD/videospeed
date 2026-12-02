@@ -2,7 +2,7 @@
 
 **Video Speed Controller** gives you fine-grained control over any HTML5 video
 or audio element, on any site. This is the UXP port of
-[igrigorik/videospeed](https://github.com/igrigorik/videospeed) **0.11.1** for
+[igrigorik/videospeed](https://github.com/igrigorik/videospeed) **0.11.2** for
 Pale Moon (28–35) and Basilisk (52–56): the same features and the same
 behavior as the Chrome extension, built as a classic XUL extension.
 
@@ -27,7 +27,7 @@ fixed pace, and we shouldn't watch at one either.
 
 ## Install
 
-1. Download `videospeed-uxp-0.11.1.xpi` from the
+1. Download `videospeed-uxp-0.11.2.xpi` from the
    [Releases page](https://github.com/SecondCityOsD/videospeed/releases).
 2. Open the Add-ons Manager (**Ctrl+Shift+A**), click the gear menu and choose
    **Install Add-on From File…**, then pick the downloaded file. Dropping the
@@ -36,10 +36,10 @@ fixed pace, and we shouldn't watch at one either.
    to the navigation toolbar.
 
 From 0.11.1 on, new versions arrive through the Add-ons Manager's automatic
-update check. Earlier versions can't check for updates, so install 0.11.1 by
-hand once. Updating keeps your settings: shortcuts recorded in the old format
-and the old "disabled sites" list are converted on the first start. What
-changed is in [CHANGELOG.md](CHANGELOG.md).
+update check. Earlier versions can't check for updates, so install the latest
+version by hand once. Updating keeps your settings: shortcuts recorded in the
+old format are converted on the first start, and the old "disabled sites" list
+shows up as site rules. What changed is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Features
 
@@ -111,11 +111,9 @@ Only where the platform requires it:
 
 - Settings are stored as browser preferences (`extensions.videospeed.*` in
   `about:config`) and are not synced between computers.
-- Site rules are evaluated by the browser side of the extension: on a disabled
-  site no extension code runs at all, and web pages never see your rule list.
-  The default rules (imgur, Microsoft Teams and Google Meet disabled) apply from
-  the first run; the Chrome version applies them only after its settings page
-  has been saved once.
+- Site rules are evaluated by the browser side of the extension before anything
+  is added to a page: on a disabled site no extension code runs at all (the
+  Chrome version loads there and then stops).
 - Google Meet and Hangouts are never touched, as in the Chrome version.
 - The controller is a plain page element rather than a Shadow DOM, so custom
   CSS can reach its inner parts too. `@import` rules in custom CSS are ignored,
@@ -142,8 +140,8 @@ list in `chrome/content/overlay.js` doesn't match the files under `src/`.
 
 Most of the code is generated from upstream rather than edited by hand:
 `tools/port-upstream.mjs` holds every upstream file the fork ships, with each
-Pale Moon adaptation as an explicit edit, and expects an upstream 0.11.1
-checkout next to this repository (`../videospeed-0.11.1`).
+Pale Moon adaptation as an explicit edit, and expects an upstream 0.11.2
+checkout next to this repository (`../videospeed-0.11.2`).
 
 ```sh
 node tools/port-upstream.mjs           # check: generated files match upstream + edits
