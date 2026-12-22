@@ -6,7 +6,7 @@ extension's behavior usually belong upstream first, in
 follows upstream releases.
 
 1. Fork <https://github.com/SecondCityOsD/videospeed>, clone it, and check out
-   the matching upstream release next to it as `../videospeed-0.11.2`.
+   the matching upstream release next to it as `../videospeed-0.12.0`.
 2. Make your change. Files generated from upstream (everything under `src/`
    except `ui/shadow-dom.js` and `styles/controller-css-defaults.js`, and the
    settings page in `chrome/content/options/` except `chrome-storage.js`) are
@@ -14,7 +14,8 @@ follows upstream releases.
    `node tools/port-upstream.mjs --write`, then `node tools/port-upstream.mjs`
    must report no differences.
 3. Keep `src/` and the settings page within Pale Moon's JavaScript support: no
-   `?.`, `??`, `??=`/`||=`/`&&=`, static class fields or `catch {}`.
+   `?.`, `??`, `??=`/`||=`/`&&=`, class fields or `catch {}`.
+   `node tools/syntax-floor.mjs` must find nothing.
 4. Run the checks described in `tools/upstream-tests/sync.mjs` and the scripts
    next to it, then build with `build.sh` or `build-xpi.ps1`.
 5. Test the XPI in Pale Moon (Add-ons Manager → gear menu → **Install Add-on

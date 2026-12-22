@@ -2,7 +2,7 @@
 
 **Video Speed Controller** gives you fine-grained control over any HTML5 video
 or audio element, on any site. This is the UXP port of
-[igrigorik/videospeed](https://github.com/igrigorik/videospeed) **0.11.2** for
+[igrigorik/videospeed](https://github.com/igrigorik/videospeed) **0.12.0** for
 Pale Moon (28–35) and Basilisk (52–56): the same features and the same
 behavior as the Chrome extension, built as a classic XUL extension.
 
@@ -27,7 +27,7 @@ fixed pace, and we shouldn't watch at one either.
 
 ## Install
 
-1. Download `videospeed-uxp-0.11.2.xpi` from the
+1. Download `videospeed-uxp-0.12.0.xpi` from the
    [Releases page](https://github.com/SecondCityOsD/videospeed/releases).
 2. Open the Add-ons Manager (**Ctrl+Shift+A**), click the gear menu and choose
    **Install Add-on From File…**, then pick the downloaded file. Dropping the
@@ -50,14 +50,15 @@ shows up as site rules. What changed is in [CHANGELOG.md](CHANGELOG.md).
 - **Fine-grained speed** — 0.07x to 16x in configurable increments.
 - **Per-site speed rules** — a default speed for specific sites (for example,
   always 2x on lecture sites).
-- **Per-site disable** — no controller at all on sites where you don't want it.
+- **Per-site disable** — no controller at all on sites where you don't want it,
+  including the players embedded in them.
 - **Remember speed** — optionally keep your last speed across pages and
   sessions.
 - **Speed fightback** — re-applies your chosen speed when a site's player
   resets it, while still respecting speeds you pick in the player's own menu.
 - **Draggable overlay** — drag the speed badge to put the controller anywhere.
 - **Fully customizable shortcuts** — remap every key, add Ctrl/Shift/Alt
-  combinations, create several preferred-speed shortcuts.
+  combinations, use the mouse wheel, create several preferred-speed shortcuts.
 - **Custom controller CSS** — style or reposition the overlay with your own
   rules.
 
@@ -76,8 +77,12 @@ shows up as site rules. What changed is in [CHANGELOG.md](CHANGELOG.md).
 | **J** | Jump back to the marker |
 
 Hovering over the controller reveals buttons to rewind, slow down, speed up and
-advance; the mouse wheel over it changes the speed, and double-clicking the
-speed badge resets it.
+advance; double-clicking the speed badge resets the speed.
+
+The mouse wheel can be a shortcut too: click a shortcut's key field in the
+settings and scroll up or down over it. It works only while the pointer is over
+the controller. Nothing is bound to the wheel by default (before 0.12.0 it
+always changed the speed).
 
 ## Toolbar button
 
@@ -91,8 +96,9 @@ shows its disabled version while the extension is off.
 Open them from the panel's gear button, or with the add-on's **Options**
 button in the Add-ons Manager. The page opens in a tab:
 
-- **Settings** — shortcuts (press a key in a shortcut field to record it,
-  Backspace to clear, Escape to unbind; **Add New** for more) and preferences:
+- **Settings** — shortcuts (press a key or scroll the mouse wheel in a shortcut
+  field to record it, Backspace to clear, Escape to unbind; **Add New** for
+  more) and preferences:
   audio support, remember speed, hide the controller by default, exclusive
   shortcuts.
 - **Advanced** — controller opacity and button size, log level, **site rules**
@@ -118,6 +124,8 @@ Only where the platform requires it:
 - The controller is a plain page element rather than a Shadow DOM, so custom
   CSS can reach its inner parts too. `@import` rules in custom CSS are ignored,
   as in Chrome.
+- The controller of a player inside a page's Shadow DOM is placed over the
+  video from outside it, where its styling reaches.
 - Controller button sizes are whole pixels.
 
 ## Building from source
@@ -140,8 +148,8 @@ list in `chrome/content/overlay.js` doesn't match the files under `src/`.
 
 Most of the code is generated from upstream rather than edited by hand:
 `tools/port-upstream.mjs` holds every upstream file the fork ships, with each
-Pale Moon adaptation as an explicit edit, and expects an upstream 0.11.2
-checkout next to this repository (`../videospeed-0.11.2`).
+Pale Moon adaptation as an explicit edit, and expects an upstream 0.12.0
+checkout next to this repository (`../videospeed-0.12.0`).
 
 ```sh
 node tools/port-upstream.mjs           # check: generated files match upstream + edits
@@ -154,7 +162,8 @@ scripts, the browser-side bridge, the settings page and the toolbar panel.
 `tools/diff-upstream.mjs` runs the speed and visibility engines side by side
 with upstream's on randomized input. Code under `src/` and the settings page
 must stay within Pale Moon's JavaScript support: no optional chaining (`?.`),
-nullish operators (`??`, `??=`), static class fields or `catch {}`.
+nullish operators (`??`, `??=`), class fields or `catch {}`;
+`node tools/syntax-floor.mjs` checks that.
 
 ## License
 
