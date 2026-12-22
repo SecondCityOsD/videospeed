@@ -13,8 +13,10 @@
 // automatically; the first run prints the pinned npm command.
 //
 // Expect failures in tests of things the fork replaces by design: the content
-// bridge (overlay.js) and the release script, real shadow roots,
-// adoptedStyleSheets and upstream's inject.css file.
+// bridge (overlay.js) and the release script, controllers that are real shadow
+// roots, adoptedStyleSheets and upstream's inject.css file, the New York Times
+// controller's place inside the page's shadow root (it goes to <body>), and
+// frames without a VSC instance (VSC is off in those that are not blob:/data:).
 import fs from 'node:fs';
 import path from 'node:path';
 import { repoRoot, upstreamRoot, runDir, PINNED, INSTALL_HINT, overlayScripts } from './lib.mjs';

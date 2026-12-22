@@ -3,14 +3,14 @@
 // xpcom.mjs (plus a stub gBrowser), driving jsdom content documents that run
 // the fork's real page scripts. Covers injection decisions, upstream's settings
 // contract (docs/settings-trust-boundary.md: the handshake, page writes,
-// preference relays, popup commands), frames, disable/teardown, site rules and
-// migrations.
+// preference relays, popup commands), frames, disable/teardown, site rules,
+// sites that embed players, blob:/data: frames, wheel shortcuts and migrations.
 //   node tools/upstream-tests/bridge.mjs
 // Exits non-zero on any failed expectation.
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
-import { repoRoot, overlayScripts, requireFromRunDir } from './lib.mjs';
+import { repoRoot, overlayScripts, requireFromRunDir, simulateMedia, until } from './lib.mjs';
 import { makePrefs } from './xpcom.mjs';
 
 const { JSDOM } = requireFromRunDir('jsdom');
@@ -51,11 +51,33 @@ function makeChrome(userPrefs = {}) {
   return { VSCPrefs, overlay: overlayCtx.VideoSpeedOverlay, gBrowser, button, user: prefs.user, errors: prefs.errors, branch: prefs.branch };
 }
 
-// A content document: jsdom page with a sized, playable <video>. The real
-// overlay decides whether to inject; the harness then runs the page scripts
-// overlay.js would have loaded (resource:// URLs do not load in jsdom), unless
-// `run` is false (a document whose scripts have not run yet).
-function makePage(chrome, url, { run = true } = {}) {
+// Document principals (nsIPrincipal), as far as overlay.js reads them.
+function webPrincipal(url) {
+  const { protocol, origin } = new URL(url);
+  const principal = {
+    URI: { scheme: protocol.slice(0, -1) },
+    get originNoSuffix() {
+      // nsPrincipal::GetOriginForURI: a path stands in for a missing host, and
+      // one with "^" in it has no origin string at all.
+      if (url.includes('^')) throw new Error('NS_ERROR_FAILURE');
+      return /^https?:$/.test(protocol) ? origin : url;
+    },
+    subsumesConsideringDomain: (other) =>
+      other === principal || (other.web !== undefined && other.web === principal.web),
+  };
+  if (/^https?:$/.test(protocol)) principal.web = origin;
+  return principal;
+}
+const SANDBOXED = { URI: { scheme: 'moz-nullprincipal' }, originNoSuffix: 'moz-nullprincipal:{1}', subsumesConsideringDomain: (other) => other === SANDBOXED };
+const SYSTEM = { URI: null, originNoSuffix: '[System Principal]', subsumesConsideringDomain: () => true };
+
+// A content document: jsdom page with a sized, playable <video>, embedded in
+// the page `parent` if there is one. The real overlay decides whether to
+// inject, and its loadSubScript calls run the page scripts in the window,
+// unless `run` is false (a document whose scripts have not run yet).
+// `page.injected` counts those calls. With `load` false nothing happens until
+// page.load().
+function makePage(chrome, url, { run = true, parent = null, principal = webPrincipal(url), load = true } = {}) {
   const dom = new JSDOM('<!doctype html><html><head></head><body><div id="p"><video src="a.mp4"></video></div></body></html>', {
     url,
     runScripts: 'outside-only',
@@ -70,40 +92,35 @@ function makePage(chrome, url, { run = true } = {}) {
     if (/^(WARNING|ERROR):/.test(line)) pageWarnings.push(line);
   };
   window.console.error = (...a) => pageErrors.push(a.join(' '));
-  const rates = new WeakMap();
-  const proto = window.HTMLMediaElement.prototype;
-  Object.defineProperty(proto, 'readyState', { configurable: true, get: () => 4 });
-  Object.defineProperty(proto, 'currentSrc', { configurable: true, get() { return this.getAttribute('src') || ''; } });
-  Object.defineProperty(proto, 'playbackRate', {
-    configurable: true,
-    get() { return rates.has(this) ? rates.get(this) : 1; },
-    set(v) {
-      const old = rates.has(this) ? rates.get(this) : 1;
-      rates.set(this, v);
-      if (old !== v) this.dispatchEvent(new window.Event('ratechange'));
-    },
-  });
-  window.HTMLElement.prototype.getBoundingClientRect = () => ({ top: 10, left: 10, width: 640, height: 360, right: 650, bottom: 370 });
-  for (const p of ['offsetWidth', 'clientWidth']) Object.defineProperty(window.HTMLElement.prototype, p, { configurable: true, get: () => 640 });
-  for (const p of ['offsetHeight', 'clientHeight']) Object.defineProperty(window.HTMLElement.prototype, p, { configurable: true, get: () => 360 });
+  simulateMedia(window);
+  // Its place among the windows, and its principal.
+  Object.defineProperty(window, 'frames', { value: [] });
+  if (parent) {
+    Object.defineProperty(window, 'parent', { value: parent.window });
+    parent.window.frames.push(window);
+  }
+  Object.defineProperty(window.document, 'nodePrincipal', { value: principal });
 
-  // nsIDOMWindowUtils author sheets, as Gecko keeps them: a per-document list
-  // outside the DOM (loading one twice is an error). `sheets` holds their CSS.
-  const sheetURIs = [];
+  // nsIDOMWindowUtils sheets, as Gecko keeps them: per-document lists outside
+  // the DOM (loading one twice is an error). `sheets` holds the CSS of the
+  // author sheets, `userSheets` that of the user sheets.
+  const sheetURIs = { 1: [], 2: [] };
   const windowUtils = {
+    USER_SHEET: 1,
     AUTHOR_SHEET: 2,
     loadSheetUsingURIString(uri, type) {
-      if (type !== 2) throw new Error(`unexpected sheet type ${type}`);
-      if (sheetURIs.includes(uri)) throw new Error('NS_ERROR_INVALID_ARG: sheet already loaded');
-      sheetURIs.push(uri);
+      if (sheetURIs[type].includes(uri)) throw new Error('NS_ERROR_INVALID_ARG: sheet already loaded');
+      sheetURIs[type].push(uri);
     },
-    removeSheetUsingURIString(uri) {
-      const at = sheetURIs.indexOf(uri);
-      if (at !== -1) sheetURIs.splice(at, 1);
+    removeSheetUsingURIString(uri, type) {
+      const at = sheetURIs[type].indexOf(uri);
+      if (at !== -1) sheetURIs[type].splice(at, 1);
     },
   };
   window.QueryInterface = () => ({ getInterface: () => windowUtils });
-  const sheets = () => sheetURIs.map((uri) => decodeURIComponent(uri.replace('data:text/css;charset=utf-8,', '')));
+  const cssOf = (uris) => uris.map((uri) => decodeURIComponent(uri.replace('data:text/css;charset=utf-8,', '')));
+  const sheets = () => cssOf(sheetURIs[2]);
+  const userSheets = () => cssOf(sheetURIs[1]);
 
   // What the chrome side sends the page, as the page receives it.
   const doc = window.document;
@@ -114,23 +131,35 @@ function makePage(chrome, url, { run = true } = {}) {
   record('VSC_SETTINGS_READY', ready);
   record('VSC_STORAGE_CHANGED', changes);
   record('VSC_MESSAGE', messages);
-  chrome.overlay.handleEvent({ type: 'DOMContentLoaded', originalTarget: doc });
-  const injected = doc.querySelectorAll('script[src^="resource://videospeed/"]').length;
-  if (injected && run) {
-    const ctx = dom.getInternalVMContext();
-    for (const rel of overlayScripts()) {
-      new vm.Script(fs.readFileSync(path.join(repoRoot, 'src', rel), 'utf8'), { filename: rel }).runInContext(ctx);
-    }
-  }
-  return { window, doc, video: doc.querySelector('video'), injected, pageErrors, pageWarnings, ready, changes, messages, sheets, frames: [] };
+  const page = { window, doc, video: doc.querySelector('video'), injected: 0, pageErrors, pageWarnings, ready, changes, messages, sheets, userSheets };
+  Object.defineProperty(window, 'wrappedJSObject', {
+    value: {
+      runScript(rel, text) {
+        page.injected += 1;
+        if (run) {
+          new vm.Script(text, { filename: rel }).runInContext(dom.getInternalVMContext());
+        }
+      },
+    },
+  });
+  page.load = () => {
+    chrome.overlay.handleEvent({ type: 'DOMContentLoaded', originalTarget: doc });
+    return page;
+  };
+  return load ? page.load() : page;
 }
 
-const asWindow = (page) => ({ document: page.doc, frames: page.frames.map(asWindow) });
-function selectTab(chrome, page) {
-  const browser = { contentWindow: asWindow(page) };
+function openTab(chrome, page) {
+  const browser = { contentWindow: page.window };
   chrome.gBrowser.browsers.push(browser);
-  chrome.gBrowser.selectedBrowser = browser;
+  return browser;
 }
+function selectTab(chrome, page) {
+  chrome.gBrowser.selectedBrowser = openTab(chrome, page);
+}
+
+/** The page asks for its settings, as its scripts do once loaded. */
+const ask = (page) => page.doc.documentElement.dispatchEvent(new page.window.CustomEvent('VSC_REQUEST_SETTINGS'));
 
 /** A page-dispatched VSC_WRITE_STORAGE (what a hostile page can send, too). */
 const write = (page, detail) => page.doc.documentElement.dispatchEvent(new page.window.CustomEvent('VSC_WRITE_STORAGE', { detail }));
@@ -141,8 +170,7 @@ const rates = (...pages) => pages.map((p) => p.video.playbackRate);
   const chrome = makeChrome({ rememberSpeed: true, lastSpeed: '1.5' });
   chrome.overlay.init();
   const top = makePage(chrome, 'https://www.example.com/watch');
-  const frame = makePage(chrome, 'https://embed.example.org/player');
-  top.frames.push(frame);
+  const frame = makePage(chrome, 'https://embed.example.org/player', { parent: top });
   selectTab(chrome, top);
   await tick(500);
 
@@ -164,6 +192,12 @@ const rates = (...pages) => pages.map((p) => p.video.playbackRate);
   expect('a written speed is rounded to two decimals, as VSC stores speeds', chrome.user.get('lastSpeed'), '1.23');
   write(top, { lastSpeed: '2.5' });
   expect('a numeric string counts (upstream readNumber)', chrome.user.get('lastSpeed'), '2.5');
+  const { set } = chrome.VSCPrefs;
+  let sets = 0;
+  chrome.VSCPrefs.set = (...args) => { sets++; return set.apply(chrome.VSCPrefs, args); };
+  for (let i = 0; i < 5; i++) write(top, { lastSpeed: 2.5 });
+  expect('the speed stored already is not written again', sets, 0);
+  chrome.VSCPrefs.set = set;
   for (const detail of [{ lastSpeed: 'fast' }, { lastSpeed: 0 }, { lastSpeed: -2 }, { lastSpeed: null }, {}, null]) write(top, detail);
   expect('non-numeric, non-positive and missing speeds are ignored', chrome.user.get('lastSpeed'), '2.5');
 
@@ -194,8 +228,8 @@ const rates = (...pages) => pages.map((p) => p.video.playbackRate);
   lastSpeed = chrome.user.get('lastSpeed');
   write(early, { lastSpeed: 4 });
   expect('before its handshake a document cannot store a speed', chrome.user.get('lastSpeed'), lastSpeed);
-  early.doc.documentElement.dispatchEvent(new early.window.CustomEvent('VSC_REQUEST_SETTINGS'));
-  early.doc.documentElement.dispatchEvent(new early.window.CustomEvent('VSC_REQUEST_SETTINGS'));
+  ask(early);
+  ask(early);
   write(early, { lastSpeed: 4 });
   expect('after it, it can; the settings request is answered once', [early.ready.length, chrome.user.get('lastSpeed')], [1, '4']);
 
@@ -331,7 +365,6 @@ const rates = (...pages) => pages.map((p) => p.video.playbackRate);
   const chrome = makeChrome();
   chrome.overlay.init();
   const tick500 = () => tick(500);
-  const scripts = (doc) => doc.querySelectorAll('script[src^="resource://videospeed/"]').length;
   const newRoot = (doc) => {
     const html = doc.createElement('html');
     html.appendChild(doc.createElement('head'));
@@ -350,9 +383,10 @@ const rates = (...pages) => pages.map((p) => p.video.playbackRate);
   const live = makePage(chrome, 'https://www.example.com/watch');
   selectTab(chrome, live);
   await tick500();
-  const injectedOnce = scripts(live.doc);
+  const injectedOnce = live.injected;
   chrome.overlay.handleEvent({ type: 'DOMContentLoaded', originalTarget: live.doc });
-  expect('a repeated DOMContentLoaded on the same root adds nothing', [injectedOnce, scripts(live.doc)], [SCRIPTS, SCRIPTS]);
+  expect('a repeated DOMContentLoaded on the same root adds nothing', [injectedOnce, live.injected], [SCRIPTS, SCRIPTS]);
+  expect('…and the page itself holds no trace of the scripts', live.doc.querySelectorAll('script').length, 0);
   newRoot(live.doc);
   const video = live.doc.createElement('video');
   video.src = 'b.mp4';
@@ -363,7 +397,7 @@ const rates = (...pages) => pages.map((p) => p.video.playbackRate);
   chrome.overlay.sendToSelectedTab({ type: 'VSC_SET_SPEED', payload: { speed: 2 } });
   await tick();
   expect('popup commands still reach the page', video.playbackRate, 2);
-  expect('no second injection without a new DOMContentLoaded', scripts(live.doc), 0);
+  expect('no second injection without a new DOMContentLoaded', live.injected, SCRIPTS);
 
   // document.open()/write(): new root + DOMContentLoaded again → fresh injection
   // and a fresh bridge on the new root.
@@ -373,7 +407,16 @@ const rates = (...pages) => pages.map((p) => p.video.playbackRate);
   const got = answers(root2);
   chrome.overlay.handleEvent({ type: 'DOMContentLoaded', originalTarget: reopened.doc });
   root2.dispatchEvent(new reopened.window.CustomEvent('VSC_REQUEST_SETTINGS'));
-  expect('a re-opened document is injected again and answered on its new root', [scripts(reopened.doc), got.length, !!(got[0] && got[0].settings)], [SCRIPTS, 1, true]);
+  expect('a re-opened document is injected again and answered on its new root', [reopened.injected, got.length, !!(got[0] && got[0].settings)], [2 * SCRIPTS, 1, true]);
+  const rewritten = reopened.doc.createElement('video');
+  rewritten.src = 'c.mp4';
+  reopened.doc.body.appendChild(rewritten);
+  selectTab(chrome, reopened);
+  await tick(1300);
+  expect('…where VSC starts over: the new video has a controller', !!rewritten.vsc, true);
+  chrome.overlay.sendToSelectedTab({ type: 'VSC_SET_SPEED', payload: { speed: 2 } });
+  await tick();
+  expect('…that listens to the popup', rewritten.playbackRate, 2);
   expect('…with its controller sheet replaced, not loaded twice', [reopened.sheets().length, chrome.errors], [1, []]);
 
   // Disabled while open: stays reload-only, as upstream's bridge keeps it.
@@ -384,7 +427,22 @@ const rates = (...pages) => pages.map((p) => p.video.playbackRate);
   chrome.VSCPrefs.set('enabled', true);
   newRoot(off.doc);
   chrome.overlay.handleEvent({ type: 'DOMContentLoaded', originalTarget: off.doc });
-  expect('a document disabled while open is not injected again', scripts(off.doc), 0);
+  expect('a document disabled while open is not injected again', off.injected, SCRIPTS);
+
+  // A page that is still arriving, or never finishes: media with a picture to
+  // show is reason enough.
+  const slow = makePage(chrome, 'https://slow.example/', { load: false });
+  const shows = () => chrome.overlay.handleEvent({ type: 'loadeddata', originalTarget: slow.video });
+  Object.defineProperty(slow.doc, 'readyState', { value: 'complete', configurable: true });
+  shows();
+  expect('media in a finished page injects nothing', slow.injected, 0);
+  Object.defineProperty(slow.doc, 'readyState', { value: 'loading', configurable: true });
+  shows();
+  expect('a page still loading is injected once its video has a picture', slow.injected, SCRIPTS);
+  slow.load();
+  expect('…and not again when it has loaded', slow.injected, SCRIPTS);
+  await tick(3200);
+  expect('…and gets its controller even if it never finishes loading', !!slow.video.vsc, true);
   expect('no page errors around replaced documents', [...live.pageErrors, ...reopened.pageErrors, ...off.pageErrors], []);
 }
 
@@ -397,7 +455,7 @@ const rates = (...pages) => pages.map((p) => p.video.playbackRate);
   const yt = makePage(chrome, 'https://www.youtube.com/watch?v=x');
   const other = makePage(chrome, 'https://www.example.com/watch');
   selectTab(chrome, yt);
-  chrome.gBrowser.browsers.push({ contentWindow: { document: other.doc, frames: [] } });
+  openTab(chrome, other);
   await tick(500);
   const hasYouTubeRules = (css) => css.includes('.ytp-hide-info-bar > vsc-controller');
   expect('an active page gets one controller sheet, and no <style> in its DOM', [yt.sheets().length, yt.doc.querySelectorAll('style').length], [1, 0]);
@@ -416,17 +474,195 @@ const rates = (...pages) => pages.map((p) => p.video.playbackRate);
   expect('clearing custom CSS removes it', yt.sheets().length, 1);
 
   const later = makePage(chrome, 'https://www.example.org/');
-  chrome.gBrowser.browsers.push({ contentWindow: { document: later.doc, frames: [] } });
+  openTab(chrome, later);
   chrome.VSCPrefs.set('customCSS', 'vsc-controller { top: 9px; }');
   await tick(500);
   expect('a page loaded with custom CSS set gets both sheets', later.sheets().length, 2);
 
+  const goFullscreen = (page, element) => {
+    Object.defineProperty(page.doc, 'fullscreenElement', { value: element, configurable: true });
+    chrome.overlay.handleEvent({ type: 'fullscreenchange', originalTarget: page.doc });
+  };
+  goFullscreen(later, later.video.parentNode);
+  expect('fullscreen in the page itself needs no other sheet', later.userSheets().length, 0);
+  const host = later.doc.body.appendChild(later.doc.createElement('div'));
+  host.attachShadow({ mode: 'open' });
+  goFullscreen(later, host);
+  goFullscreen(later, null);
+  goFullscreen(later, host);
+  expect('fullscreen inside a shadow root loads the user sheet, once', [later.userSheets().length, later.sheets().length], [1, 2]);
+  const selectors = later.userSheets()[0].match(/[^{}]+(?=\{)/g).join(',').split(',').map((s) => s.trim());
+  expect('…whose rules select controllers in shadow roots only', selectors.filter((s) => !/^\.?vsc-controller\.vsc-shadowed(?![\w-])/.test(s)), []);
+  expect('…and leave the sizes to the inline styles', later.userSheets()[0].match(/(font-size|line-height):[^;]*important/g), null);
+
   chrome.VSCPrefs.set('enabled', false);
-  expect('disabling removes every sheet', [yt.sheets().length, other.sheets().length, later.sheets().length], [0, 0, 0]);
+  expect('disabling removes every sheet', [yt.sheets().length, other.sheets().length, later.sheets().length, later.userSheets().length], [0, 0, 0, 0]);
   chrome.VSCPrefs.set('enabled', true);
   expect('re-enabling attaches nothing (reload-only)', yt.sheets().length, 0);
   expect('no chrome or page errors with sheets', [chrome.errors, yt.pageErrors, other.pageErrors, later.pageErrors], [[], [], [], []]);
 }
 
+// --- 7. Players embedded in other sites --------------------------------------------
+// Upstream reads location.ancestorOrigins, which Goanna lacks; overlay.js
+// builds the list. What it must hold is Chrome's: origins only, nearest first,
+// "null" for a sandboxed or file: document (blink Location::ancestorOrigins,
+// SecurityOrigin::ToString).
+{
+  const off = (...patterns) => patterns.map((pattern) => ({ pattern, enabled: false, speed: null }));
+  const withRules = (siteRules) => {
+    const chrome = makeChrome(siteRules ? { siteRules: JSON.stringify(siteRules) } : {});
+    chrome.overlay.init();
+    return chrome;
+  };
+  const chrome = withRules([
+    ...off('host.example', 'path.example/watch', '/^https:\\/\\/re\\./'),
+    { pattern: 'fast.example', enabled: true, speed: 3 },
+    { pattern: 'twice.example', enabled: true, speed: null },
+    ...off('twice.example'),
+  ]);
+  const open = (url, options) => makePage(chrome, url, { run: false, ...options });
+  const player = (parent) => open('https://player.example/embed/1', { parent });
+  const ancestors = (page) => chrome.overlay._bridges.get(page.doc).ancestorOrigins;
+  const other = open('https://other.example/a');
+
+  expect('a player in its own tab, or in a site without a rule, runs', [open('https://player.example/embed/1'), player(other)].map((p) => [p.injected, ancestors(p)]), [[SCRIPTS, []], [SCRIPTS, ['https://other.example']]]);
+  expect('a player in a disabled site gets no page scripts (#1634)', ['https://host.example/a', 'https://www.host.example:8443/a', 'https://re.example/a'].map((url) => player(open(url)).injected), [0, 0, 0]);
+  expect('…at any depth', player(open('https://mid.example/', { parent: open('https://host.example/a') })).injected, 0);
+  expect('embedding sites are listed nearest first', ancestors(player(open('https://mid.example/', { parent: other }))), ['https://mid.example', 'https://other.example']);
+  expect('a frame without an address counts as the site that made it', player(open('about:srcdoc', { parent: other, principal: webPrincipal('https://host.example/') })).injected, 0);
+  expect('a rule with a path does not reach players: only origins are known', player(open('https://path.example/watch')).injected, SCRIPTS);
+  expect('the FIRST rule matching the embedding site decides', player(open('https://twice.example/')).injected, SCRIPTS);
+  expect('sandboxed, file: and built-in pages around a player have no site', [
+    open('https://host.example/a', { principal: SANDBOXED }),
+    open('file:///C:/videos/a.html'),
+    open('file:///C:/videos/b.html', { principal: webPrincipal('file:///C:/videos/^b.html') }),
+    open('https://shell.example/', { principal: SYSTEM }),
+  ].map((parent) => ancestors(player(parent))), [['null'], ['null'], ['null'], ['null']]);
+  const fast = player(open('https://fast.example/'));
+  ask(fast);
+  expect('the embedding site\'s speed is not the player\'s', fast.ready.map((r) => r.settings && r.settings.initialSpeed), [null]);
+
+  const late = player(open('https://later.example/'));
+  chrome.VSCPrefs.set('siteRules', off('later.example'));
+  ask(late);
+  expect('a rule saved before the player asks for its settings still counts', [late.injected, late.ready], [SCRIPTS, [{ abort: true }]]);
+
+  const fresh = withRules(null);
+  expect('the default rules count for embedding sites', makePage(fresh, 'https://player.example/', { run: false, parent: makePage(fresh, 'https://imgur.com/x') }).injected, 0);
+  fresh.VSCPrefs.set('blacklist', 'old.example');
+  expect('…and so does a legacy blacklist', makePage(fresh, 'https://player.example/', { run: false, parent: makePage(fresh, 'https://old.example/') }).injected, 0);
+  expect('no chrome errors with embedded players', [chrome.errors, fresh.errors], [[], []]);
+}
+
+// --- 8. blob: and data: frames ---------------------------------------------------------
+// VSC is injected into neither; the page around them runs the controllers in
+// there, and overlay.js attaches that page's sheets.
+{
+  const chrome = makeChrome({ customCSS: 'vsc-controller { top: 5px; }', siteRules: JSON.stringify([{ pattern: 'host.example', enabled: false, speed: null }]) });
+  chrome.overlay.init();
+  const site = webPrincipal('https://www.example.com/');
+  const frame = (parent, url, options) => makePage(chrome, url, { parent, principal: site, ...options });
+  const counts = (pages) => pages.map((p) => p.sheets().length);
+
+  const owner = makePage(chrome, 'https://www.example.com/', { run: false, load: false });
+  selectTab(chrome, owner);
+  const early = frame(owner, 'blob:https://www.example.com/early');
+  const deep = frame(early, 'blob:https://www.example.com/deep');
+  owner.load();
+  const before = counts([early, deep]);
+  ask(owner);
+  expect('a blob: frame that loads first, and one inside it, get the sheets with their page', [before, owner.sheets().length, early.sheets(), deep.sheets()], [[0, 0], 2, owner.sheets(), owner.sheets()]);
+  const late = frame(owner, 'blob:https://www.example.com/late');
+  const data = frame(owner, 'data:text/html,<video>');
+  const adopted = [early, deep, late, data];
+  expect('blob: and data: frames that load later get them at once', [late.sheets(), data.sheets()], [owner.sheets(), owner.sheets()]);
+  expect('no page script goes into any of them', adopted.map((p) => p.injected), [0, 0, 0, 0]);
+  late.load();
+  expect('a repeated DOMContentLoaded adds nothing', late.sheets(), owner.sheets());
+  expect('about:, sandboxed, foreign and same-site https: frames are left alone', counts([
+    frame(owner, 'about:blank'),
+    frame(owner, 'blob:https://www.example.com/sandboxed', { principal: SANDBOXED }),
+    frame(owner, 'blob:https://ads.example/x', { principal: webPrincipal('https://ads.example/') }),
+    frame(owner, 'https://www.example.com/frame', { run: false }),
+  ]), [0, 0, 0, 0]);
+  const disabled = makePage(chrome, 'https://host.example/');
+  expect('so are a blob: page in its own tab and one in a disabled site', counts([
+    makePage(chrome, 'blob:https://www.example.com/tab', { principal: site }),
+    frame(disabled, 'blob:https://host.example/x', { principal: webPrincipal('https://host.example/') }),
+  ]), [0, 0]);
+
+  const custom = 'vsc-controller { top: 9px; }';
+  chrome.VSCPrefs.set('customCSS', custom);
+  await until(() => owner.sheets()[1] === custom);
+  expect('a custom CSS change reaches every frame', adopted.map((p) => p.sheets()[1]), [custom, custom, custom, custom]);
+  expect('a frame that loads after the change gets the new CSS', frame(owner, 'blob:https://www.example.com/after').sheets(), owner.sheets());
+  chrome.VSCPrefs.set('customCSS', '');
+  await until(() => owner.sheets().length === 1);
+  expect('clearing it removes it everywhere', adopted.map((p) => p.sheets()), adopted.map(() => owner.sheets()));
+  late.doc.open();
+  late.doc.write('<p>new</p>');
+  late.doc.close();
+  late.load();
+  expect('a rewritten blob: document is styled again', late.sheets(), owner.sheets());
+
+  chrome.VSCPrefs.set('enabled', false);
+  expect('disabling removes the sheets everywhere', counts([owner, ...adopted]), [0, 0, 0, 0, 0]);
+  chrome.VSCPrefs.set('enabled', true);
+  expect('re-enabling is reload-only for new frames, too', frame(owner, 'blob:https://www.example.com/again').sheets(), []);
+  expect('VSC events go only where VSC scripts run', [early, deep, data].map((p) => [p.ready, p.changes, p.messages]), [[[], [], []], [[], [], []], [[], [], []]]);
+  expect('no chrome errors with blob: and data: frames', chrome.errors, []);
+}
+{
+  // End to end, and both sides' idea of which frames the page serves.
+  const chrome = makeChrome();
+  chrome.overlay.init();
+  const site = webPrincipal('https://www.example.com/');
+  const owner = makePage(chrome, 'https://www.example.com/', { load: false });
+  const inner = makePage(chrome, 'blob:https://www.example.com/x', { parent: owner, principal: site });
+  const element = owner.doc.body.appendChild(owner.doc.createElement('iframe'));
+  Object.defineProperty(element, 'contentDocument', { value: inner.doc });
+  Object.defineProperty(element, 'contentWindow', { value: inner.window });
+  let sheetsAtAttach = null;
+  new inner.window.MutationObserver(() => {
+    if (sheetsAtAttach === null && inner.doc.querySelector('vsc-controller')) sheetsAtAttach = inner.sheets().length;
+  }).observe(inner.doc, { childList: true, subtree: true });
+  owner.load();
+  expect('a video in a blob: frame gets a controller, with its sheet already there', [await until(() => inner.video.vsc && sheetsAtAttach !== null), sheetsAtAttach], [true, 1]);
+  const { mediaObserver } = owner.window.VSC_controller;
+  const urls = ['blob:https://www.example.com/y', 'data:text/html,x', 'about:blank', 'https://www.example.com/f', 'http://www.example.com/f', 'file:///C:/f.html'];
+  expect('the page scripts scan exactly the frames overlay.js styles', urls.map((url) => {
+    const page = makePage(chrome, url, { parent: owner, principal: site, run: false });
+    return [mediaObserver.unmanagedFrameDocument({ contentWindow: page.window, contentDocument: page.doc }) !== null, page.sheets().length > 0];
+  }), [[true, true], [true, true], [false, false], [false, false], [false, false], [false, false]]);
+  expect('no errors with a video in a blob: frame', [chrome.errors, owner.pageErrors, inner.pageErrors], [[], [], []]);
+}
+
+// --- 9. Wheel shortcuts, from storage to the page ----------------------------------------
+{
+  const up = { action: 'faster', code: 'WheelUp', key: null, keyCode: null, displayKey: 'Wheel Up', value: 0.1, predefined: false };
+  const chrome = makeChrome({ schemaVersion: 2, keyBindings: JSON.stringify([up]) });
+  chrome.overlay.init();
+  const page = makePage(chrome, 'https://www.example.com/');
+  selectTab(chrome, page);
+  await until(() => page.video.vsc);
+  expect('the start-up migration leaves a wheel shortcut as it is', chrome.VSCPrefs.getAll().keyBindings, [up]);
+  const { ShadowDOMManager } = page.window.VSC;
+  const controller = ShadowDOMManager.getController(ShadowDOMManager.getRoot(page.video.vsc.div));
+  controller.dispatchEvent(new page.window.MouseEvent('mouseenter'));
+  const entered = page.window.performance.now();
+  await until(() => page.window.performance.now() - entered > 330);
+  const turn = (deltaY) => {
+    const e = new page.window.WheelEvent('wheel', { deltaY, deltaMode: 1, bubbles: true, cancelable: true });
+    controller.dispatchEvent(e);
+    return [page.video.playbackRate, e.defaultPrevented];
+  };
+  expect('a saved wheel shortcut works on the page', [turn(-3), turn(3)], [[1.1, true], [1.1, false]]);
+  chrome.VSCPrefs.set('keyBindings', [{ ...up, code: 'WheelDown', displayKey: 'Wheel Down', value: 0.5 }]);
+  await until(() => page.changes.length);
+  expect('an edited one works on an open page', [turn(-3), turn(3)], [[1.1, false], [1.6, true]]);
+  expect('no errors with wheel shortcuts', [chrome.errors, page.pageErrors], [[], []]);
+}
+
 console.log(failures ? `\n${failures} expectation(s) FAILED` : '\nall expectations passed');
-process.exitCode = failures ? 1 : 0;
+// The pages' timers (a controller follows its video) would keep node running.
+process.exit(failures ? 1 : 0);

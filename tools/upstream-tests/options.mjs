@@ -5,8 +5,8 @@
 // (resource://videospeed/* from src/, the rest from chrome/content/options/)
 // as successive classic scripts in one jsdom window — over the real
 // chrome-storage.js shim and VSCPrefs.jsm on the simulated pref branch
-// (xpcom.mjs). Covers restore, save, shortcut recording, site rules, CSS
-// validation, reset, export/import, live storage changes, the speed-value
+// (xpcom.mjs). Covers restore, save, key and wheel shortcut recording, site
+// rules, CSS validation, reset, export/import, live storage changes, the speed-value
 // input filter, the shim's chrome.storage semantics and the install wiring.
 //   node tools/upstream-tests/options.mjs
 // Exits non-zero on any failed expectation or page error.
@@ -218,7 +218,8 @@ const DEFAULTS = await (async () => {
   p.key(rewind, { code: 'Escape', key: 'Escape', keyCode: 27 });
   const advance = p.row('advance').querySelector('.customKey');
   p.key(advance, { code: 'Backspace', key: 'Backspace', keyCode: 8 });
-  expect('Escape unbinds ("null"), Backspace clears', [rewind.value, advance.value], ['null', '']);
+  expect('Escape unbinds ("none"), Backspace clears', [rewind.value, advance.value], ['none', '']);
+  p.doc.dispatchEvent(new p.window.Event('focus')); // as Gecko does
 
   await p.click(p.$('#add'));
   const custom = p.$$('#shortcuts-container .row.customs').pop();
@@ -233,6 +234,126 @@ const DEFAULTS = await (async () => {
   expect('an unbound key stores code null', kb.find((b) => b.action === 'rewind').code, null);
   expect('the custom shortcut is stored', kb.find((b) => !b.predefined), { action: 'pause', code: 'Numpad5', key: 101, keyCode: 101, displayKey: 'Num 5', value: 0, predefined: false });
   expect('no page errors while recording', p.errors, []);
+  p.window.close();
+}
+
+// --- 3a. Keys used twice, and numbers that make no sense -------------------------------
+{
+  const p = await openOptions();
+  const notes = () => p.$$('.shortcut-duplicate').map((n) => [n.parentNode.closest('.row').id, n.textContent]);
+  const field = (action) => p.row(action).querySelector('.customKey');
+  const dirty = () => p.$('#save').classList.contains('has-changes');
+  expect('the default shortcuts share no key', notes(), []);
+  p.key(field('faster'), { code: 'KeyS', key: 's', keyCode: 83 });
+  expect('a key that is taken gets a note naming its owner', notes(), [['faster', 'Not used: this key is already set for "Decrease speed" above.']]);
+  p.key(field('faster'), { code: 'KeyS', key: 's', keyCode: 83, ctrlKey: true });
+  expect('the same key in another combination is another shortcut', notes(), []);
+  p.key(field('slower'), { code: 'KeyD', key: 'd', keyCode: 68 });
+  p.key(field('faster'), { code: 'KeyD', key: 'd', keyCode: 68 });
+  p.key(field('slower'), { code: 'Escape', key: 'Escape', keyCode: 27 });
+  expect('the note goes away with its reason', notes(), []);
+
+  const refused = async (id, text) => {
+    const input = p.$(id);
+    const old = input.value;
+    p.setValue(input, text);
+    await p.click(p.$('#save'));
+    const got = [p.status(), dirty(), p.prefs.user.size];
+    input.value = old;
+    return got;
+  };
+  const no = (message) => [`Error: ${message}`, true, 0];
+  const opacity = no('Controller opacity must be a number from 0 to 1.');
+  const size = no('Controller button size must be a number from 1 to 200.');
+  for (const text of ['abc', '-5', '1.2', '']) {
+    expect(`opacity "${text}" is refused; nothing is saved, the edits stay unsaved`, await refused('#controllerOpacity', text), opacity);
+  }
+  for (const text of ['abc', '-5', '0', '', '1000']) {
+    expect(`button size "${text}" is refused`, await refused('#controllerButtonSize', text), size);
+  }
+  await p.click(p.$('#add'));
+  p.$$('.customs').pop().querySelector('.customDo').value = 'rewind';
+  await p.click(p.$('#save'));
+  expect('a new shortcut without its value is refused', [p.status(), p.prefs.user.size], ['Error: "Rewind" needs a value above 0.', 0]);
+  p.setValue(p.$$('.customs').pop().querySelector('.customValue'), '5');
+  await p.click(p.$('#save'));
+  expect('…and saved with one', [dirty(), p.prefs.VSCPrefs.getAll().keyBindings.pop().value], [false, 5]);
+  expect('no page errors', p.errors, []);
+  p.window.close();
+
+  const saved = await openOptions({ keyBindings: JSON.stringify([
+    { action: 'pause', code: 'KeyP', keyCode: 80, displayKey: 'p', value: 0, predefined: false },
+    { action: 'muted', code: 'KeyP', keyCode: 80, displayKey: 'p', value: 0, predefined: false },
+  ]) });
+  expect('a saved duplicate is marked on opening', saved.$$('.shortcut-duplicate').length, 1);
+  await saved.click(saved.$$('.removeParent')[0]);
+  expect('…until its rival is taken off the list', saved.$$('.shortcut-duplicate').length, 0);
+  saved.window.close();
+}
+
+// --- 3b. Wheel shortcuts, and the Save button while recording --------------------------
+{
+  const p = await openOptions();
+  const { window, $ } = p;
+  const unsaved = () => $('#save').classList.contains('has-changes');
+  const wheel = (target, init) => {
+    const e = new window.WheelEvent('wheel', { bubbles: true, cancelable: true, deltaMode: 1, ...init });
+    target.dispatchEvent(e);
+    return e.defaultPrevented;
+  };
+  const add = async (action, value) => {
+    await p.click($('#add'));
+    const row = p.$$('#shortcuts-container .row.customs').pop();
+    row.querySelector('.customDo').value = action;
+    row.querySelector('.customDo').dispatchEvent(new window.Event('change', { bubbles: true }));
+    p.setValue(row.querySelector('.customValue'), value);
+    row.querySelector('.customKey').focus();
+    return row;
+  };
+
+  const faster = p.row('faster').querySelector('.customKey');
+  expect('the wheel over a field without the focus scrolls the page', [wheel(faster, { deltaY: -3 }), faster.value], [false, 'D']);
+  faster.focus();
+  expect('so does the wheel elsewhere while a field has it', [wheel(p.doc.getElementById('vsc-body'), { deltaY: -3 }), faster.value], [false, 'D']);
+  expect('Ctrl+wheel (zoom) is not recorded, and nothing is unsaved yet', [wheel(faster, { deltaY: -3, ctrlKey: true }), faster.value, unsaved()], [false, 'D', false]);
+  expect('a focused field records the wheel, and Save shows unsaved changes', [wheel(faster, { deltaY: -3 }), faster.value, unsaved()], [true, 'Wheel Up', true]);
+  const slower = (await add('slower', '0.25')).querySelector('.customKey');
+  const prompt = slower.placeholder;
+  wheel(slower, { deltaY: 3, altKey: true });
+  expect('a new row asks for "key or wheel" and records a chord', [prompt, slower.value], ['key or wheel', 'Alt + Wheel Down']);
+  const row = await add('louder', '0.2');
+  const louder = row.querySelector('.customKey');
+  const warned = () => !!row.querySelector('.shortcut-warning');
+  wheel(louder, { deltaX: -120, shiftKey: true, deltaMode: 0 });
+  const sideways = [louder.value, warned()];
+  wheel(louder, { deltaY: -4, shiftKey: true, deltaMode: 0 });
+  expect('a Shift chord may arrive as sideways scrolling; a touchpad gets a warning', [sideways, louder.value, warned()], [['Shift + Wheel Up', false], 'Shift + Wheel Up', true]);
+
+  await p.click($('#save'));
+  const wheels = p.prefs.VSCPrefs.getAll().keyBindings.filter((b) => /^Wheel/.test(b.code));
+  const modifiers = { ctrl: false, alt: false, shift: false, meta: false };
+  expect('wheel shortcuts are stored like recorded keys, without a keyCode', wheels, [
+    { action: 'faster', code: 'WheelUp', key: null, keyCode: null, displayKey: 'Wheel Up', value: 0.1, predefined: true },
+    { action: 'slower', code: 'WheelDown', key: null, keyCode: null, displayKey: 'Wheel Down', value: 0.25, predefined: false, modifiers: { ...modifiers, alt: true } },
+    { action: 'louder', code: 'WheelUp', key: null, keyCode: null, displayKey: 'Wheel Up', value: 0.2, predefined: false, modifiers: { ...modifiers, shift: true } },
+  ]);
+  const again = await openOptions(Object.fromEntries(p.prefs.user));
+  expect('a reopened page shows them', again.$$('.customKey').map((i) => i.value).filter((v) => v.includes('Wheel')), ['Wheel Up', 'Alt + Wheel Down', 'Shift + Wheel Up']);
+  expect('the FAQ index links its mouse wheel entry', [$('a[href="#faq-wheel"]').textContent, !!$('h4#faq-wheel')], ['Mouse wheel', true]);
+  expect('no page errors with wheel shortcuts', [...p.errors, ...again.errors], []);
+  p.window.close();
+  again.window.close();
+}
+for (const [label, init] of [
+  ['recording a key', { code: 'KeyQ', key: 'q', keyCode: 81 }],
+  ['unbinding with Escape', { code: 'Escape', key: 'Escape', keyCode: 27 }],
+  ['clearing with Backspace', { code: 'Backspace', key: 'Backspace', keyCode: 8 }],
+]) {
+  const p = await openOptions();
+  const unsaved = () => p.$('#save').classList.contains('has-changes');
+  const before = unsaved();
+  p.key(p.row('slower').querySelector('.customKey'), init);
+  expect(`${label} shows unsaved changes`, [before, unsaved()], [false, true]);
   p.window.close();
 }
 
@@ -300,6 +421,7 @@ const DEFAULTS = await (async () => {
   expect('reset restores every default', [s.enabled, s.rememberSpeed, s.customCSS, s.siteRules, s.keyBindings.length, s.schemaVersion], [true, false, '', DEFAULTS.siteRules, DEFAULTS.keyBindings.length, 2]);
   expect('reset clears keys outside the schema too (chrome.storage clear)', p.prefs.user.has('speeds'), false);
   expect('reset re-renders the page', [p.rules().length, p.$$('#shortcuts-container .row.customs').length, p.status()], [3, DEFAULTS.keyBindings.length, 'Default options restored']);
+  expect('nothing is left to save after a reset', p.$('#save').classList.contains('has-changes'), false);
   expect('no page errors in reset', p.errors, []);
   p.window.close();
 }

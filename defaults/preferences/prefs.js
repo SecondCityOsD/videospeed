@@ -1,4 +1,4 @@
-// Video Speed Controller — default preferences (upstream 0.11.2 DEFAULT_SETTINGS)
+// Video Speed Controller — default preferences (upstream 0.12.0 DEFAULT_SETTINGS)
 pref("extensions.videospeed.enabled", true);
 pref("extensions.videospeed.lastSpeed", "1.0");
 pref("extensions.videospeed.rememberSpeed", false);

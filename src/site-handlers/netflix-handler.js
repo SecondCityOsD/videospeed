@@ -2,7 +2,7 @@
  * Netflix-specific handler
  */
 
-// UXP: the fork loads every module as its own classic <script> in page scope;
+// UXP: the fork runs every module as its own classic script in page scope;
 // upstream gets one esbuild IIFE around the whole bundle. This wrapper keeps
 // top-level bindings out of the page's global lexical scope, where a site
 // script declaring the same name would throw a redeclaration SyntaxError.
@@ -82,6 +82,9 @@ class NetflixHandler extends window.VSC.BaseSiteHandler {
    * @returns {boolean} True if video should be ignored
    */
   shouldIgnoreVideo(video) {
+    if (super.shouldIgnoreVideo(video)) {
+      return true;
+    }
     // Ignore preview videos or thumbnails
     return (
       video.classList.contains('preview-video') ||

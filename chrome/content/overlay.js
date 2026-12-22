@@ -4,12 +4,13 @@ Components.utils.import("resource://gre/modules/Services.jsm");
 Components.utils.import("chrome://videospeed-modules/content/VSCPrefs.jsm");
 
 /**
- * Chrome-side half of the extension: the UXP counterpart of upstream 0.11.2's
+ * Chrome-side half of the extension: the UXP counterpart of upstream 0.12.0's
  * background.js (toolbar icon, settings migration) and
  * entries/content-bridge.js (the per-document settings bridge).
  *
  * For every http/https/file document (in every frame) that is not disabled,
- * a bridge object is registered and the page scripts are injected. The page
+ * neither itself nor through a site it is embedded in, a bridge object is
+ * registered and the page scripts are injected. The page
  * half (src/core/storage-manager.js) then talks to that bridge exactly as it
  * talks to upstream's ISOLATED-world bridge — CustomEvents on the document
  * element, under upstream's settings contract
@@ -32,6 +33,8 @@ Components.utils.import("chrome://videospeed-modules/content/VSCPrefs.jsm");
  *   - The controller CSS is attached here, as author sheets the page cannot
  *     touch (see "Controller sheets") — upstream's manifest CSS and adopted
  *     stylesheets are out of the page's reach, too.
+ *   - blob: and data: frames get those sheets from the document around them,
+ *     whose page scripts run the controllers in there (see _adoptFrame).
  *   - Preference changes that land together (one settings save) reach the page
  *     as one VSC_STORAGE_CHANGED, as one chrome.storage call does upstream:
  *     prefs notify one key at a time, so the relay waits for the batch.
@@ -44,9 +47,12 @@ var VideoSpeedOverlay = {
   // This list is the single source of truth for shipped page scripts:
   // build-xpi.ps1 / build.sh refuse to build unless it matches the .js files
   // under src/ exactly (no missing entries, no unlisted files).
-  // Order mirrors upstream 0.11.2's src/entries/inject-entry.js, minus
-  // ui/vsc-controller-element.js (a comment-only file).
+  // Order mirrors upstream 0.12.0's src/entries/inject-entry.js, minus
+  // ui/vsc-controller-element.js (a comment-only file) and plus the fork's own
+  // content/restart.js, core/rate-watch.js and ui/controller-placement.js.
   _contentScripts: [
+    // First: a rewritten document still holds the previous run.
+    "content/restart.js",
     // constants.js reads these five from window.VSC (upstream imports them,
     // so the bundle evaluates them first too, in this order).
     "utils/key-maps.js",
@@ -64,6 +70,7 @@ var VideoSpeedOverlay = {
     "core/arbiter.js",
     "core/intent-classifier.js",
     "core/speed-arbitration.js",
+    "core/rate-watch.js",
     "core/controller-visibility.js",
     "utils/event-manager.js",
     "core/storage-manager.js",
@@ -76,6 +83,7 @@ var VideoSpeedOverlay = {
     "ui/controls.js",
     "ui/drag-handler.js",
     "ui/shadow-dom.js",
+    "ui/controller-placement.js",
     // Every handler before index.js: SiteHandlerManager lists them eagerly.
     "site-handlers/base-handler.js",
     "site-handlers/netflix-handler.js",
@@ -84,6 +92,8 @@ var VideoSpeedOverlay = {
     "site-handlers/amazon-handler.js",
     "site-handlers/apple-handler.js",
     "site-handlers/dailymotion-handler.js",
+    "site-handlers/instagram-handler.js",
+    "site-handlers/nytimes-handler.js",
     "site-handlers/frame-handler.js",
     "site-handlers/index.js",
     // Netflix's page-world seek bridge (NetflixHandler posts to it).
@@ -110,9 +120,13 @@ var VideoSpeedOverlay = {
     // update; VSCPrefs runs them once per application session.
     VSCPrefs.migrate();
 
-    // Inject into every content document (all frames) as soon as its DOM is
-    // ready.
+    // Every content document (all frames) gets its scripts once its DOM is
+    // ready, or as soon as media in it has a picture to show: a page that is
+    // still arriving can play a video for a long time before DOMContentLoaded,
+    // and one that never finishes arriving (nytimes.com) never fires it.
     gBrowser.addEventListener("DOMContentLoaded", this, false);
+    gBrowser.addEventListener("loadeddata", this, true); // does not bubble
+    gBrowser.addEventListener("fullscreenchange", this, true);
 
     // Live settings: relay extensions.videospeed.* changes to the bridges of
     // already-open documents. The relay diffs against this copy of storage.
@@ -124,6 +138,8 @@ var VideoSpeedOverlay = {
 
   uninit: function() {
     gBrowser.removeEventListener("DOMContentLoaded", this, false);
+    gBrowser.removeEventListener("loadeddata", this, true);
+    gBrowser.removeEventListener("fullscreenchange", this, true);
     if (this._prefObserver) {
       VSCPrefs.removeObserver(this._prefObserver);
       this._prefObserver = null;
@@ -131,8 +147,13 @@ var VideoSpeedOverlay = {
   },
 
   handleEvent: function(event) {
+    var target = event.originalTarget;
     if (event.type === "DOMContentLoaded") {
-      this._onContentReady(event);
+      this._openDocument(target);
+    } else if (event.type === "fullscreenchange") {
+      this._loadShadowSheet(target);
+    } else if (target.ownerDocument && target.ownerDocument.readyState !== "complete") {
+      this._openDocument(target.ownerDocument);
     }
   },
 
@@ -207,18 +228,19 @@ var VideoSpeedOverlay = {
     document.persist("nav-bar", "currentset");
   },
 
-  _onContentReady: function(event) {
-    var doc = event.originalTarget;
+  // Give a document its bridge and its scripts, once per document version.
+  _openDocument: function(doc) {
     if (!doc || doc.nodeType !== doc.DOCUMENT_NODE || !doc.location) return;
     var win = doc.defaultView;
     var root = doc.documentElement;
     if (!win || !root) return;
 
-    // One injection per document *version*. document.open()/write() gives the
-    // document a new root and fires DOMContentLoaded again; Gecko also gives
-    // it a fresh window (Chrome keeps the old one, so upstream's scripts
-    // survive), which takes the injected scripts with it — inject again, as
-    // the 0.10.2 port did. A document disabled while open stays reload-only.
+    // document.open()/write() gives the document a new root and fires
+    // DOMContentLoaded again. It also drops every event listener in the page,
+    // the injected scripts' own included (older engines replace the window
+    // altogether), so they are injected again; content/restart.js clears away
+    // what is left of the first run. A document disabled while open stays
+    // reload-only.
     var previous = this._bridges.get(doc);
     if (previous) {
       if (previous.root === root || previous.disabledForDocument) return;
@@ -230,44 +252,77 @@ var VideoSpeedOverlay = {
     // Upstream content_scripts.matches: http, https and file only (about:
     // frames fail closed there; here they are simply never injected).
     var scheme = doc.location.protocol;
-    if (scheme !== "http:" && scheme !== "https:" && scheme !== "file:") return;
-    var href = doc.location.href;
-    if (this._EXCLUDED_URL.test(href)) return;
-
-    // Where upstream's bridge would answer {abort}, inject nothing at all:
-    // the page world never sees window.VSC.
-    var stored = this._readStored();
-    if (!stored || !this._modules().resolveRuntimeSettings(stored, href)) return;
+    if (scheme !== "http:" && scheme !== "https:" && scheme !== "file:") {
+      this._adoptFrame(doc);
+      return;
+    }
+    if (this._EXCLUDED_URL.test(doc.location.href)) return;
 
     // `root` is the element both sides talk on for this document's life, even
     // if the page later swaps in another <html> (upstream's bridge and page
     // scripts capture document.documentElement once, too).
-    var bridge = { doc: doc, win: win, root: root, active: false, disabledForDocument: false };
+    var bridge = {
+      doc: doc,
+      win: win,
+      root: root,
+      ancestorOrigins: this._ancestorOrigins(win),
+      active: false,
+      disabledForDocument: false,
+    };
+
+    // Where upstream's bridge would answer {abort}, inject nothing at all:
+    // the page world never sees window.VSC.
+    if (!this._resolveSettings(bridge)) return;
+
     this._bridges.set(doc, bridge);
     this._attachBridge(bridge);
-    this._injectScripts(doc);
+    this._injectScripts(bridge);
   },
 
-  _injectScripts: function(doc) {
-    var basePath = "resource://videospeed/";
-    var head = doc.head || doc.documentElement;
-    if (!head) return;
+  // Upstream's location.ancestorOrigins, which Goanna lacks: the origins of
+  // the documents `win` is embedded in, nearest first. As in Chrome, a
+  // sandboxed or file: document counts as "null"; so does any other that has
+  // no web origin. Fixed for a document's life — when a document around it
+  // goes away, it goes with it.
+  _ancestorOrigins: function(win) {
+    var origins = [];
+    while (win.parent && win.parent !== win) {
+      win = win.parent;
+      var principal = win.document.nodePrincipal;
+      var isWeb = principal.URI && /^https?$/.test(principal.URI.scheme);
+      origins.push(isWeb ? principal.originNoSuffix : "null");
+    }
+    return origins;
+  },
 
-    this._contentScripts.forEach(function(scriptPath) {
-      try {
-        var script = doc.createElement("script");
-        script.src = basePath + scriptPath;
-        script.type = "application/javascript";
-        script.async = false; // preserve execution order across all scripts
-        // Surface load failures (404, CSP block, parse error) to Browser Console.
-        script.onerror = function() {
-          Components.utils.reportError("VSC: failed to load " + basePath + scriptPath);
-        };
-        head.appendChild(script);
-      } catch(e) {
-        Components.utils.reportError("VSC: Failed to inject " + scriptPath + ": " + e);
+  // The document's runtime settings from the latest storage, or null where
+  // VSC is off: its own site, or one it is embedded in, is disabled. Both
+  // addresses are read on this side, where the page cannot alter them.
+  _resolveSettings: function(bridge) {
+    var stored = this._readStored();
+    return stored && this._modules().resolveRuntimeSettings(
+      stored, bridge.doc.location.href, bridge.ancestorOrigins);
+  },
+
+  // Run the page scripts in the page's own global. loadSubScript compiles them
+  // for the scope it is given, so they are ordinary page code with the page's
+  // principal, as a <script src> would make them — but nothing is added to the
+  // page: no element it could sweep or find, no load that leaving the page or
+  // pressing Stop could abort halfway, nothing for its CSP to judge.
+  _injectScripts: function(bridge) {
+    var page = bridge.win.wrappedJSObject;
+    var scriptPath;
+    try {
+      for (var i = 0; i < this._contentScripts.length; i++) {
+        scriptPath = this._contentScripts[i];
+        Services.scriptloader.loadSubScript(
+          "resource://videospeed/" + scriptPath, page, "UTF-8");
       }
-    });
+    } catch(e) {
+      // Something the page did to its globals (a window.VSC of its own). The
+      // scripts are of no use without each other, so leave it at that.
+      Components.utils.reportError("VSC: not running in this page, " + scriptPath + ": " + e);
+    }
   },
 
   // --- Bridge ------------------------------------------------------------
@@ -287,6 +342,7 @@ var VideoSpeedOverlay = {
   },
 
   _dispatch: function(bridge, type, detail) {
+    if (bridge.adopted) return; // none of our scripts run in there
     try {
       var evt = new bridge.win.CustomEvent(type, {
         detail: Components.utils.cloneInto(detail, bridge.win),
@@ -303,10 +359,7 @@ var VideoSpeedOverlay = {
   // document's own URL — rule edits after this take effect on the next load —
   // or {abort: true} when VSC is off here.
   _answerSettingsRequest: function(bridge) {
-    var stored = this._readStored();
-    var settings = (stored && !bridge.disabledForDocument)
-      ? this._modules().resolveRuntimeSettings(stored, bridge.doc.location.href)
-      : null;
+    var settings = bridge.disabledForDocument ? null : this._resolveSettings(bridge);
     if (!settings) {
       this._dispatch(bridge, "VSC_SETTINGS_READY", { abort: true });
       return;
@@ -315,6 +368,7 @@ var VideoSpeedOverlay = {
     bridge.active = true;
     // Upstream's initialize() injects the controller CSS once settings load.
     this._loadSheets(bridge, settings.customCSS);
+    this._adoptFramesOf(bridge);
     this._dispatch(bridge, "VSC_SETTINGS_READY", { settings: settings });
   },
 
@@ -325,9 +379,14 @@ var VideoSpeedOverlay = {
     var stored = this._readStored();
     if (!bridge.active || !stored || !modules.readPreference(stored, "rememberSpeed")) return;
 
-    var detail = event.detail;
-    var lastSpeed = modules.normalizeRememberedSpeed(detail != null ? detail.lastSpeed : undefined);
-    if (lastSpeed === null) return;
+    var speed;
+    try {
+      speed = event.detail.lastSpeed;
+    } catch(e) {
+      return; // no payload, or one with a getter, which chrome code may not run
+    }
+    var lastSpeed = modules.normalizeRememberedSpeed(speed);
+    if (lastSpeed === null || lastSpeed === stored.lastSpeed) return;
 
     try {
       VSCPrefs.set("lastSpeed", lastSpeed);
@@ -351,11 +410,15 @@ var VideoSpeedOverlay = {
                      .getInterface(Components.interfaces.nsIDOMWindowUtils);
   },
 
-  _addSheet: function(bridge, css) {
-    var uri = "data:text/css;charset=utf-8," + encodeURIComponent(css);
+  _sheetURI: function(css) {
+    return "data:text/css;charset=utf-8," + encodeURIComponent(css);
+  },
+
+  // `level`: "AUTHOR_SHEET" or "USER_SHEET".
+  _addSheet: function(bridge, uri, level) {
     try {
       var utils = this._windowUtils(bridge);
-      utils.loadSheetUsingURIString(uri, utils.AUTHOR_SHEET);
+      utils.loadSheetUsingURIString(uri, utils[level]);
       return uri;
     } catch(e) {
       Components.utils.reportError("VSC: could not attach the controller CSS: " + e);
@@ -363,11 +426,11 @@ var VideoSpeedOverlay = {
     }
   },
 
-  _removeSheet: function(bridge, uri) {
+  _removeSheet: function(bridge, uri, level) {
     if (!uri) return;
     try {
       var utils = this._windowUtils(bridge);
-      utils.removeSheetUsingURIString(uri, utils.AUTHOR_SHEET);
+      utils.removeSheetUsingURIString(uri, utils[level]);
     } catch(e) {
       // The document went away, and its sheets with it.
     }
@@ -378,29 +441,86 @@ var VideoSpeedOverlay = {
   _loadSheets: function(bridge, customCSS) {
     if (bridge.sheets) return;
     bridge.sheets = {
-      controller: this._addSheet(bridge,
-        this._modules().controllerSheetCSS(bridge.doc.location.hostname)),
+      controller: this._addSheet(bridge, this._sheetURI(
+        this._modules().controllerSheetCSS(bridge.doc.location.hostname)), "AUTHOR_SHEET"),
       custom: null,
+      shadow: null,
     };
     this._setCustomSheet(bridge, customCSS);
+  },
+
+  // A player that goes fullscreen inside a shadow root takes its controller in
+  // there with it (ui/controller-placement.js), where the sheets above do not
+  // apply. A user sheet does; it is loaded the first time a page needs it.
+  _loadShadowSheet: function(doc) {
+    var bridge = this._bridges.get(doc);
+    if (!bridge || !bridge.sheets || bridge.sheets.shadow) return;
+    if (!doc.fullscreenElement || !doc.fullscreenElement.shadowRoot) return;
+    bridge.sheets.shadow = this._addSheet(bridge, this._sheetURI(
+      this._modules().shadowSheetCSS()), "USER_SHEET");
+  },
+
+  // A frame VSC is never injected into, but that its embedder can read — blob:,
+  // and data:, which inherits its embedder's origin in Goanna — is served by
+  // that embedder: its page scripts find the media in there and attach the
+  // controllers (MediaObserver.unmanagedFrameDocument, which names the same
+  // schemes). Upstream's controllers bring their CSS along in their shadow
+  // root. Here the frame gets the embedder's own sheets, and a bridge of its
+  // own so that they follow every later change.
+  _adoptFrame: function(doc) {
+    var root = doc.documentElement;
+    if (!root || this._bridges.has(doc)) return;
+    if (/^(https?|file|about):$/.test(doc.location.protocol)) return;
+
+    var win = doc.defaultView;
+    var owner = this._bridges.get(win.parent.document);
+    if (!owner || !owner.sheets) return;
+    if (!owner.doc.nodePrincipal.subsumesConsideringDomain(doc.nodePrincipal)) return;
+
+    var bridge = {
+      doc: doc,
+      win: win,
+      root: root,
+      adopted: true,
+      active: true,
+      disabledForDocument: false,
+    };
+    this._bridges.set(doc, bridge);
+    var sheets = owner.sheets;
+    bridge.sheets = {
+      controller: sheets.controller && this._addSheet(bridge, sheets.controller, "AUTHOR_SHEET"),
+      custom: sheets.custom && this._addSheet(bridge, sheets.custom, "AUTHOR_SHEET"),
+      shadow: null,
+    };
+    this._adoptFramesOf(bridge);
+  },
+
+  // Frames that finished loading before their embedder had its sheets; later
+  // ones are adopted as they load (_openDocument).
+  _adoptFramesOf: function(owner) {
+    var frames = owner.win.frames;
+    for (var i = 0; i < frames.length; i++) {
+      this._adoptFrame(frames[i].document);
+    }
   },
 
   // Upstream setupCSSLiveUpdates(): replace the custom sheet. A newly loaded
   // sheet comes after the controller sheet, keeping the cascade order.
   _setCustomSheet: function(bridge, customCSS) {
     if (!bridge.sheets) return;
-    this._removeSheet(bridge, bridge.sheets.custom);
+    this._removeSheet(bridge, bridge.sheets.custom, "AUTHOR_SHEET");
     bridge.sheets.custom = null;
     var css = this._modules().customSheetCSS(customCSS);
     if (css) {
-      bridge.sheets.custom = this._addSheet(bridge, css);
+      bridge.sheets.custom = this._addSheet(bridge, this._sheetURI(css), "AUTHOR_SHEET");
     }
   },
 
   _removeSheets: function(bridge) {
     if (!bridge.sheets) return;
-    this._removeSheet(bridge, bridge.sheets.controller);
-    this._removeSheet(bridge, bridge.sheets.custom);
+    this._removeSheet(bridge, bridge.sheets.controller, "AUTHOR_SHEET");
+    this._removeSheet(bridge, bridge.sheets.custom, "AUTHOR_SHEET");
+    this._removeSheet(bridge, bridge.sheets.shadow, "USER_SHEET");
     bridge.sheets = null;
   },
 

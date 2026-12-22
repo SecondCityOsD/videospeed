@@ -120,7 +120,7 @@ const ACTION_OPTIONS = [
 // Column spec for shortcut rows (used by createRow)
 const SHORTCUT_COLUMNS = [
   { key: 'action', type: 'select', className: 'customDo', options: ACTION_OPTIONS },
-  { key: 'keyInput', type: 'text', className: 'customKey', placeholder: 'press a key' },
+  { key: 'keyInput', type: 'text', className: 'customKey', placeholder: 'key or wheel' },
   { key: 'value', type: 'text', className: 'customValue', placeholder: 'value (0.10)' },
 ];
 
@@ -258,9 +258,9 @@ function validateControllerCSS(css) {
 // TODO(v3): Remove keyCodeAliases once all bindings have displayKey field
 // and the legacy `key` integer field is dropped from the schema.
 const keyCodeAliases = {
-  0: 'null',
-  null: 'null',
-  undefined: 'null',
+  0: 'none',
+  null: 'none',
+  undefined: 'none',
   32: 'Space',
   37: 'Left',
   38: 'Up',
@@ -342,7 +342,7 @@ let layoutMap = null;
  */
 function formatShortcutDisplay(displayKey, modifiers) {
   if (!displayKey) {
-    return 'null';
+    return 'none';
   }
   const parts = [];
   if (modifiers) {
@@ -421,15 +421,17 @@ function recordKeyPress(e) {
     e.target.keyCode = null;
     e.target.displayKey = null;
     e.target.modifiers = undefined;
+    notifyRecorded(e.target);
     e.preventDefault();
     e.stopPropagation();
     return;
   } else if (e.code === 'Escape') {
-    e.target.value = 'null';
+    e.target.value = 'none';
     e.target.code = null;
     e.target.keyCode = null;
     e.target.displayKey = null;
     e.target.modifiers = undefined;
+    notifyRecorded(e.target);
     e.preventDefault();
     e.stopPropagation();
     return;
@@ -485,8 +487,85 @@ function recordKeyPress(e) {
     showWarning(e.target, 'Some Cmd/Meta combinations are intercepted by the OS and may not work.');
   }
 
+  notifyRecorded(e.target);
   e.preventDefault();
   e.stopPropagation();
+}
+
+/**
+ * Record a mouse wheel direction as a shortcut.
+ *
+ * A field records the wheel only while it is focused and the pointer is over
+ * it, which is where the pointer already is after the click that focused it.
+ * Everywhere else the wheel keeps scrolling the options page.
+ *
+ * The result is an ordinary binding whose `code` is WheelUp or WheelDown and
+ * which has no keyCode, so it round-trips through createKeyBindings and
+ * storage like a recorded key.
+ */
+function recordWheel(e) {
+  if (document.activeElement !== e.target) {
+    return;
+  }
+  const input = window.VSC.Constants.wheelInputFromEvent(e);
+  if (!input) {
+    return;
+  }
+
+  e.target.code = input.code;
+  e.target.keyCode = null;
+  e.target.displayKey = window.VSC.Constants.displayKeyFromCode(input.code);
+  e.target.modifiers = input.modifiers;
+
+  e.target.value = formatShortcutDisplay(e.target.displayKey, e.target.modifiers);
+  autoSizeKeyInput(e.target);
+
+  clearWarning(e.target);
+  if (window.VSC.Constants.isTouchpadScroll(e)) {
+    showWarning(
+      e.target,
+      'Touchpad and smooth scrolling are ignored on pages. This shortcut needs a mouse wheel with distinct notches.'
+    );
+  }
+
+  notifyRecorded(e.target);
+  e.preventDefault();
+  e.stopPropagation();
+}
+
+/**
+ * Tell the page a shortcut field changed. Recording sets the field's value
+ * from script, which fires no input event, so without this the Save button
+ * never shows unsaved changes after a shortcut is recorded or cleared.
+ */
+function notifyRecorded(input) {
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  markDuplicateKeys();
+}
+
+/** UXP: a note under every shortcut whose key an earlier one already has. */
+function markDuplicateKeys() {
+  document.querySelectorAll('.shortcut-duplicate').forEach((note) => note.remove());
+  const taken = new Map();
+  document.querySelectorAll('.customs').forEach((row) => {
+    const input = row.querySelector('.customKey');
+    const key = input.code || input.keyCode;
+    if (!key) {
+      return;
+    }
+    const mods = input.modifiers || {};
+    const chord = JSON.stringify([key, !!mods.ctrl, !!mods.alt, !!mods.shift, !!mods.meta]);
+    const select = row.querySelector('.customDo');
+    if (!taken.has(chord)) {
+      taken.set(chord, select.options[select.selectedIndex].textContent);
+      return;
+    }
+    const note = createHTMLElement('span');
+    note.className = 'shortcut-duplicate';
+    note.textContent = `Not used: this key is already set for "${taken.get(chord)}" above.`;
+    note.style.cssText = 'display:block;color:#c57600;font-size:11px;margin-top:2px;';
+    input.parentNode.insertBefore(note, input.nextSibling);
+  });
 }
 
 function showWarning(input, message) {
@@ -525,7 +604,7 @@ function inputBlur(e) {
       e.target.modifiers
     );
   } else if (e.target.code === null) {
-    e.target.value = 'null';
+    e.target.value = 'none';
   } else {
     // Legacy fallback
     const kc = e.target.keyCode;
@@ -672,6 +751,29 @@ function collectSiteRules() {
     .filter((r) => r.pattern);
 }
 
+/** UXP: what is wrong with the number fields, or null. */
+function numberProblem() {
+  const read = (field) => (field.value.trim() === '' ? NaN : Number(field.value));
+  const opacity = read(document.getElementById('controllerOpacity'));
+  if (!(opacity >= 0 && opacity <= 1)) {
+    return 'Controller opacity must be a number from 0 to 1.';
+  }
+  const size = read(document.getElementById('controllerButtonSize'));
+  if (!(size >= 1 && size <= 200)) {
+    return 'Controller button size must be a number from 1 to 200.';
+  }
+  for (const row of document.querySelectorAll('.customs')) {
+    const select = row.querySelector('.customDo');
+    if (
+      !window.VSC.Constants.CUSTOM_ACTIONS_NO_VALUES.includes(select.value) &&
+      !(read(row.querySelector('.customValue')) > 0)
+    ) {
+      return `"${select.options[select.selectedIndex].textContent}" needs a value above 0.`;
+    }
+  }
+  return null;
+}
+
 // Validates settings before saving
 function validate() {
   let valid = true;
@@ -733,13 +835,26 @@ function validate() {
     }
   }
 
+  const problem = numberProblem();
+  if (problem) {
+    status.textContent = `Error: ${problem}`;
+    status.classList.add('show', 'error');
+    valid = false;
+    window.validationTimeout = setTimeout(() => {
+      status.textContent = '';
+      status.classList.remove('show', 'error');
+    }, 5000);
+  }
+
   return valid;
 }
 
-// Saves options using VideoSpeedConfig system
+// Saves options using VideoSpeedConfig system. UXP: resolves to whether they
+// were saved, as do restore_defaults and handleImportFile: the Save button
+// marked everything saved also when it was not.
 async function save_options() {
   if (validate() === false) {
-    return;
+    return false;
   }
 
   const status = document.getElementById('status');
@@ -813,6 +928,7 @@ async function save_options() {
         status.classList.remove('show', 'error');
       }, 3000);
     }
+    return ok;
   } catch (error) {
     console.error('Failed to save options:', error);
     status.textContent = `Error saving options: ${error.message}`;
@@ -870,6 +986,7 @@ async function restore_options() {
         setShortcutInput(row.querySelector('.customKey'), item);
       }
     }
+    markDuplicateKeys();
   } catch (error) {
     console.error('Failed to restore options:', error);
     document.getElementById('status').textContent = `Error loading options: ${error.message}`;
@@ -911,6 +1028,7 @@ async function restore_defaults() {
       status.textContent = '';
       status.classList.remove('show', 'success');
     }, 2000);
+    return true;
   } catch (error) {
     console.error('Failed to restore defaults:', error);
     status.textContent = `Error restoring defaults: ${error.message}`;
@@ -1034,6 +1152,7 @@ async function handleImportFile(event) {
       status.textContent = '';
       status.classList.remove('show', 'success');
     }, 2000);
+    return true;
   } catch (error) {
     console.error('Failed to import settings:', error);
     status.textContent = `Import failed: ${error.message}`;
@@ -1085,8 +1204,9 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   saveBtn.addEventListener('click', async (e) => {
     e.preventDefault();
-    await save_options();
-    markClean();
+    if (await save_options()) {
+      markClean();
+    }
   });
 
   document.getElementById('add').addEventListener('click', () => {
@@ -1100,8 +1220,9 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   document.getElementById('restore').addEventListener('click', async (e) => {
     e.preventDefault();
-    await restore_defaults();
-    markDirty();
+    if (await restore_defaults()) {
+      markClean();
+    }
   });
 
   document.getElementById('export').addEventListener('click', (e) => {
@@ -1114,7 +1235,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     import_settings();
   });
 
-  document.getElementById('importFile').addEventListener('change', handleImportFile);
+  document.getElementById('importFile').addEventListener('change', async (e) => {
+    e.stopPropagation(); // choosing a file edits nothing
+    if (await handleImportFile(e)) {
+      markClean();
+    }
+  });
 
   document.getElementById('tab-settings').addEventListener('click', () => switchTab('settings'));
   document.getElementById('tab-advanced').addEventListener('click', () => switchTab('advanced'));
@@ -1161,7 +1287,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
 
   function eventCaller(event, className, funcName) {
-    if (!event.target.classList.contains(className)) {
+    if (!event.target.classList || !event.target.classList.contains(className)) {
       return;
     }
     funcName(event);
@@ -1202,9 +1328,17 @@ document.addEventListener('DOMContentLoaded', async () => {
   document.addEventListener('keydown', (event) => {
     eventCaller(event, 'customKey', recordKeyPress);
   });
+  document.addEventListener(
+    'wheel',
+    (event) => {
+      eventCaller(event, 'customKey', recordWheel);
+    },
+    { passive: false }
+  );
   document.addEventListener('click', (event) => {
     eventCaller(event, 'removeParent', () => {
       event.target.closest('.row').remove();
+      markDuplicateKeys();
       markDirty();
     });
   });

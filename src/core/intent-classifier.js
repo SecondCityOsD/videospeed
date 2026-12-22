@@ -45,7 +45,7 @@
  * hostname knowledge lives in one registry (matches()).
  */
 
-// UXP: the fork loads every module as its own classic <script> in page scope;
+// UXP: the fork runs every module as its own classic script in page scope;
 // upstream gets one esbuild IIFE around the whole bundle. This wrapper keeps
 // top-level bindings out of the page's global lexical scope, where a site
 // script declaring the same name would throw a redeclaration SyntaxError.
@@ -541,13 +541,16 @@ class IntentClassifier {
    * Compute durable user-intent evidence without consuming temporary-hold
    * state. A strong native choice must outrank a concurrent hold signature:
    * users can deliberately select 2x while a pointer remains down.
-   * @param {Object} ctx - { media?, timeStamp }
+   * @param {Object} ctx - { media?, timeStamp, changedAt? }
    * @returns {{clickInWindow: boolean, strong: boolean}}
    * @private
    */
   intentEvidence(ctx) {
-    const withinWindow = (ts) =>
-      ts > 0 && ctx.timeStamp - ts >= 0 && ctx.timeStamp - ts < USER_GESTURE_WINDOW_MS;
+    // UXP: the event can come long after the change (core/rate-watch.js). Only
+    // the gesture is measured against the change itself: seeks and media
+    // resets are known by their own, equally late, events.
+    const at = (ctx.changedAt != null) ? ctx.changedAt : ctx.timeStamp;
+    const withinWindow = (ts) => ts > 0 && at - ts >= 0 && at - ts < USER_GESTURE_WINDOW_MS;
 
     // Do not combine an unresolved click with a resolved-media click into a
     // synthetic sequence: that would re-open cross-player attribution through

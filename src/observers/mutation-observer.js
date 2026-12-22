@@ -2,7 +2,7 @@
  * DOM mutation observer for detecting video elements
  */
 
-// UXP: the fork loads every module as its own classic <script> in page scope;
+// UXP: the fork runs every module as its own classic script in page scope;
 // upstream gets one esbuild IIFE around the whole bundle. This wrapper keeps
 // top-level bindings out of the page's global lexical scope, where a site
 // script declaring the same name would throw a redeclaration SyntaxError.
@@ -11,23 +11,58 @@
 
 window.VSC = window.VSC || {};
 
-// UXP: upstream calls requestIdleCallback unguarded. Where the engine lacks
-// it, a short timeout stands in — scoped to this module rather than installed
-// as a page global the site would see (inject.js checks for it itself).
-const requestIdleCallback =
-  typeof window.requestIdleCallback === 'function'
-    ? window.requestIdleCallback.bind(window)
-    : (callback, options) =>
-        setTimeout(callback, options && options.timeout ? Math.min(options.timeout, 50) : 1);
+// Cap buffered MutationRecords while waiting for an idle callback. In a
+// backgrounded or continuously busy tab Chrome suppresses requestIdleCallback
+// indefinitely while MutationObserver still fires, so an unbounded queue
+// would pin every MutationRecord and its detached DOM subtrees in memory.
+// Past this limit the buffer is dropped and idle recovery falls back to a
+// full deep scan plus tracked-media reconciliation.
+const MAX_PENDING_MUTATIONS = 1000;
+
+// UXP: upstream calls these two unguarded; the fork's idle waits are bounded
+// (DomUtils.whenIdle, which returns its cancel function).
+const requestIdleCallback = (...args) => window.VSC.DomUtils.whenIdle(...args);
+const cancelIdleCallback = (cancel) => cancel();
 
 class VideoMutationObserver {
-  constructor(config, onVideoFound, onVideoRemoved, mediaObserver) {
+  constructor(config, onVideoFound, onVideoRemoved, mediaObserver, onRescanNeeded = () => {}) {
     this.config = config;
     this.onVideoFound = onVideoFound;
     this.onVideoRemoved = onVideoRemoved;
     this.mediaObserver = mediaObserver;
+    // Asks the owner for a deep scan (docs/media-discovery.md) when shadow
+    // roots or media may have appeared without a mutation this class can
+    // walk cheaply: a late custom element definition, a replaced <html>, or
+    // a mutation buffer that overflowed while idle callbacks were suppressed.
+    this.onRescanNeeded = onRescanNeeded;
     this.observer = null;
-    this.shadowObservers = new Map();
+    // Set by stop(). Disconnecting an observer does not recall a batch it
+    // already delivered: that batch is sitting in an idle callback and runs
+    // later. Everything that could watch or subscribe checks this first, so
+    // a stale batch cannot bring observation back (#1664). An instance is
+    // never restarted (re-enabling takes effect on reload), so a flag is
+    // enough and no generation counter is needed.
+    this.stopped = false;
+
+    // One lane per observer, each with its own buffer and at most one pending
+    // requestIdleCallback. The lanes are separate because their timing differs
+    // on purpose: document batches wait for a truly idle browser (no forced
+    // timeout, so we never touch the page during a site's post-load init),
+    // while shadow-root batches are bounded at 500 ms. A shared callback would
+    // hand whichever lane scheduled first's timing to the other.
+    this.documentLane = this.createLane();
+    this.shadowLane = this.createLane({ timeout: 500 });
+
+    // Discovery contract (docs/media-discovery.md): every open shadow root is
+    // watched from the moment it is known. One observer serves all of them;
+    // the WeakSet only prevents double registration and never keeps a
+    // removed root alive.
+    this.shadowObserver = null;
+    this.watchedShadowRoots = new WeakSet();
+    // Custom element names seen without a definition. Names, never elements:
+    // most hyphenated tags on framework pages are never defined, and holding
+    // their elements would pin detached DOM for the life of the page.
+    this.awaitedDefinitions = new Set();
   }
 
   /**
@@ -39,9 +74,7 @@ class VideoMutationObserver {
       // Process mutations when the browser is genuinely idle — no forced timeout.
       // Sites do async post-load init that's sensitive to DOM insertions; a
       // forced timeout can fire during that window.
-      requestIdleCallback(() => {
-        this.processMutations(mutations);
-      });
+      this.enqueueMutations(mutations, this.documentLane);
     });
 
     const observerOptions = {
@@ -55,11 +88,114 @@ class VideoMutationObserver {
   }
 
   /**
+   * @param {IdleRequestOptions} [idleOptions] - requestIdleCallback options for this lane
+   * @returns {{pending: Array<MutationRecord>, overflowed: boolean, idleCallbackId: number|null, idleOptions: IdleRequestOptions|undefined}}
+   * @private
+   */
+  createLane(idleOptions) {
+    return { pending: [], overflowed: false, idleCallbackId: null, idleOptions };
+  }
+
+  /**
+   * Coalesce a lane's mutation batches behind its single pending
+   * requestIdleCallback, dropping the buffer and falling back to a full
+   * rescan if mutations pile up past MAX_PENDING_MUTATIONS while idle
+   * callbacks are throttled.
+   * @param {Array<MutationRecord>} mutations - Delivered mutation batch
+   * @param {Object} [lane] - Lane the batch belongs to
+   * @private
+   */
+  enqueueMutations(mutations, lane = this.documentLane) {
+    if (this.stopped || !mutations || mutations.length === 0) {
+      return;
+    }
+
+    if (!lane.overflowed) {
+      if (lane.pending.length + mutations.length > MAX_PENDING_MUTATIONS) {
+        lane.pending = [];
+        lane.overflowed = true;
+      } else {
+        for (let i = 0; i < mutations.length; i += 1) {
+          lane.pending.push(mutations[i]);
+        }
+      }
+    }
+
+    if (lane.idleCallbackId === null) {
+      const flush = () => this.flushLane(lane);
+      lane.idleCallbackId = lane.idleOptions
+        ? requestIdleCallback(flush, lane.idleOptions)
+        : requestIdleCallback(flush);
+    }
+  }
+
+  /**
+   * Drain a lane's coalesced mutations, or recover from its buffer overflow.
+   * @param {Object} lane - Lane whose idle callback fired
+   * @private
+   */
+  flushLane(lane) {
+    const { overflowed, pending } = lane;
+    this.resetLane(lane);
+
+    if (this.stopped) {
+      return;
+    }
+
+    if (overflowed) {
+      this.reconcileTrackedMedia();
+      this.onRescanNeeded();
+      return;
+    }
+
+    this.processMutations(pending);
+  }
+
+  /**
+   * @param {Object} lane - Lane to empty
+   * @private
+   */
+  resetLane(lane) {
+    lane.pending = [];
+    lane.overflowed = false;
+    lane.idleCallbackId = null;
+  }
+
+  /**
+   * Reconcile already-tracked media after a mutation buffer overflow: remove
+   * controllers for media that disconnected while updates were dropped, and
+   * refresh visibility on media that remained connected.
+   * @private
+   */
+  reconcileTrackedMedia() {
+    const controllers = window.VSC.stateManager && window.VSC.stateManager.controllers;
+    if (!controllers) {
+      return;
+    }
+
+    for (const info of Array.from(controllers.values())) {
+      const media = (info.controller && info.controller.video) || info.element;
+      if (!media) {
+        continue;
+      }
+      if (!media.isConnected) {
+        this.onVideoRemoved(media);
+      } else {
+        this.recheckVideoElement(media);
+      }
+    }
+  }
+
+  /**
    * Process mutation events
    * @param {Array<MutationRecord>} mutations - Mutation records
    * @private
    */
   processMutations(mutations) {
+    if (this.stopped) {
+      return;
+    }
+
     mutations.forEach((mutation) => {
       switch (mutation.type) {
         case 'childList':
@@ -86,9 +222,14 @@ class VideoMutationObserver {
       }
 
       if (node === document.documentElement) {
-        // Document was replaced (e.g., watch.sling.com uses document.write)
-        window.VSC.logger.debug('Document was replaced, reinitializing');
-        this.onDocumentReplaced();
+        // The page swapped in a new <html>. React 18 does this when
+        // hydrating a whole document fails, and the replacement arrives
+        // fully built in this one record, so no later mutation will report
+        // what is inside it. Everything in it is new, which is the deep
+        // scan's job: walking it here would be one unbroken pass over the
+        // entire page. Controllers on the old tree go with removedNodes.
+        window.VSC.logger.debug('Document element replaced, rescanning');
+        this.onRescanNeeded();
         return;
       }
 
@@ -220,6 +361,9 @@ class VideoMutationObserver {
         this.onVideoRemoved(node);
       }
     } else {
+      if (added) {
+        this.awaitDefinition(node);
+      }
       this.processNodeChildren(node, parent, added);
     }
   }
@@ -252,59 +396,94 @@ class VideoMutationObserver {
   }
 
   /**
-   * Set up observer for shadow root
+   * Watch a shadow root for media added to it later. Idempotent.
    * @param {ShadowRoot} shadowRoot - Shadow root to observe
-   * @private
    */
   observeShadowRoot(shadowRoot) {
-    if (this.shadowObservers.has(shadowRoot)) {
-      return; // Already observing
+    if (this.stopped || this.watchedShadowRoots.has(shadowRoot)) {
+      return;
     }
 
-    const shadowObserver = new MutationObserver((mutations) => {
-      requestIdleCallback(
-        () => {
-          this.processMutations(mutations);
-        },
-        { timeout: 500 }
-      );
-    });
+    if (!this.shadowObserver) {
+      this.shadowObserver = new MutationObserver((mutations) => {
+        this.enqueueMutations(mutations, this.shadowLane);
+      });
+    }
 
-    const observerOptions = {
+    this.shadowObserver.observe(shadowRoot, {
       attributeFilter: ['aria-hidden', 'data-focus-method'],
       childList: true,
       subtree: true,
-    };
-
-    shadowObserver.observe(shadowRoot, observerOptions);
-    this.shadowObservers.set(shadowRoot, shadowObserver);
+    });
+    this.watchedShadowRoots.add(shadowRoot);
 
     window.VSC.logger.debug('Shadow root observer added');
   }
 
   /**
-   * Handle document replacement
-   * @private
+   * A custom element with no definition yet has no shadow root to watch, and
+   * gaining one on upgrade is not a DOM mutation. Ask the registry to say
+   * when its name is defined; upgrade runs synchronously inside define(), so
+   * the roots exist by the time onRescanNeeded fires.
+   * @param {Element} element - Element met by a scan or a mutation walk
    */
-  onDocumentReplaced() {
-    // This callback should trigger reinitialization
-    window.VSC.logger.warn('Document replacement detected - full reinitialization needed');
+  awaitDefinition(element) {
+    const name = element.localName;
+    if (this.stopped || !name || !name.includes('-') || this.awaitedDefinitions.has(name)) {
+      return;
+    }
+    // Our own controller host is hyphenated but never registered.
+    if (name.startsWith('vsc-')) {
+      return;
+    }
+
+    const view = element.ownerDocument && element.ownerDocument.defaultView;
+    const registry = view && view.customElements;
+    if (!registry || registry.get(name)) {
+      return;
+    }
+
+    this.awaitedDefinitions.add(name);
+    registry.whenDefined(name).then(
+      () => {
+        // stop() may have run while the definition was pending.
+        if (this.awaitedDefinitions.delete(name)) {
+          window.VSC.logger.debug(`Custom element <${name}> defined, rescanning`);
+          this.onRescanNeeded();
+        }
+      },
+      () => {
+        // Hyphenated names that can never be custom elements (font-face,
+        // annotation-xml, ...) reject. Nothing to wait for.
+      }
+    );
   }
 
   /**
-   * Stop observing and clean up
+   * Stop observing and clean up. Final: nothing is watched, subscribed to or
+   * processed afterwards, including batches delivered before this call.
    */
   stop() {
+    this.stopped = true;
+
+    for (const lane of [this.documentLane, this.shadowLane]) {
+      if (lane.idleCallbackId !== null && typeof cancelIdleCallback === 'function') {
+        cancelIdleCallback(lane.idleCallbackId);
+      }
+      this.resetLane(lane);
+    }
+
     if (this.observer) {
       this.observer.disconnect();
       this.observer = null;
     }
 
-    // Clean up shadow observers
-    for (const shadowObserver of this.shadowObservers.values()) {
-      shadowObserver.disconnect();
+    if (this.shadowObserver) {
+      this.shadowObserver.disconnect();
+      this.shadowObserver = null;
     }
-    this.shadowObservers.clear();
+    this.watchedShadowRoots = new WeakSet();
+    this.awaitedDefinitions.clear();
 
     window.VSC.logger.debug('Video mutation observer stopped');
   }

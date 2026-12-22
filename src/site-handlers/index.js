@@ -2,7 +2,7 @@
  * Site handler factory and manager
  */
 
-// UXP: the fork loads every module as its own classic <script> in page scope;
+// UXP: the fork runs every module as its own classic script in page scope;
 // upstream gets one esbuild IIFE around the whole bundle. This wrapper keeps
 // top-level bindings out of the page's global lexical scope, where a site
 // script declaring the same name would throw a redeclaration SyntaxError.
@@ -21,6 +21,8 @@ class SiteHandlerManager {
       window.VSC.AmazonHandler,
       window.VSC.AppleHandler,
       window.VSC.DailymotionHandler,
+      window.VSC.InstagramHandler,
+      window.VSC.NYTimesHandler,
       window.VSC.FrameHandler,
     ];
   }
@@ -100,21 +102,7 @@ class SiteHandlerManager {
    * @returns {boolean} True if video should be ignored
    */
   shouldIgnoreVideo(video) {
-    const handler = this.getCurrentHandler();
-    if (handler.shouldIgnoreVideo(video)) {
-      return true;
-    }
-
-    // Detect gif-like videos: muted looping videos with no native controls.
-    // Sites like Telegram, X, Imgur serve animated stickers/GIFs as <video
-    // autoplay loop muted> elements. Showing a speed overlay on these is
-    // visually noisy and not useful.
-    if (video.tagName === 'VIDEO' && video.loop && video.muted && !video.controls) {
-      window.VSC.logger.debug('Video ignored: gif-video pattern (loop + muted + no controls)');
-      return true;
-    }
-
-    return false;
+    return this.getCurrentHandler().shouldIgnoreVideo(video);
   }
 
   /**

@@ -33,8 +33,9 @@
  *     CSSStyleSheet#replaceSync(), which drops @import rules.
  *
  * Also here: CONTROLLER_CSS, the inner-controller layout and visibility
- * precedence (upstream's shadow-root stylesheet), and the builders for the two
- * sheets overlay.js loads into a page (controllerSheetCSS, customSheetCSS).
+ * precedence (upstream's shadow-root stylesheet), and the builders for the
+ * sheets overlay.js loads into a page (controllerSheetCSS, customSheetCSS,
+ * shadowSheetCSS).
  * Upstream's CSS is out of the page's reach — manifest CSS and adopted
  * stylesheets are not DOM nodes — so the fork does not put it in <style>
  * elements either: overlay.js attaches these as author sheets
@@ -49,9 +50,8 @@
 (function () {
 'use strict';
 
-const DEFAULT_CONTROLLER_CSS = `/* === Base host rules (upstream inject.css) === */
-
-vsc-controller {
+/** The controller's own host rule (upstream inject.css). */
+const HOST_CSS = `vsc-controller {
   /* Out of normal flow by default; site overrides change to relative. */
   position: absolute;
   /* Pin host origin so flex/grid static-positioning cannot center it. */
@@ -69,7 +69,13 @@ vsc-controller {
   background: transparent !important;
   border: none !important;
   padding: 0 !important;
-}
+  /* UXP: a page that animates everything must not make it glide into place. */
+  transition-property: opacity, visibility !important;
+}`;
+
+const DEFAULT_CONTROLLER_CSS = `/* === Base host rules (upstream inject.css) === */
+
+${HOST_CSS}
 
 /* shift YT 3D controller down */
 /* e.g. https://www.youtube.com/watch?v=erftYPflJzQ */
@@ -428,6 +434,8 @@ const CONTROLLER_CSS =
     // !important outranks normal-priority inline styles and would freeze the
     // controller at 0,0).
     'top: 0; left: 0;' +
+    // As for the host: only fades may be animated, not moves.
+    'transition-property: opacity, visibility !important;' +
     'display: inline-block !important;' +
     'background: black !important; color: white !important;' +
     'border-radius: 6px !important; padding: 4px !important;' +
@@ -542,10 +550,26 @@ function customSheetCSS(customCSS) {
   return stripCSSImports(customCSS || '');
 }
 
+/**
+ * The sheet for a controller inside a page's shadow root, where it goes only in
+ * fullscreen (ui/controller-placement.js). Author sheets of the document stop
+ * at a shadow root, user sheets do not, so overlay.js loads this as one. There
+ * an !important outranks even an inline one, so the sizes the controller sets
+ * inline (ui/shadow-dom.js) go without. Its rules select .vsc-shadowed only, and
+ * leave every other controller to the sheets above.
+ * @returns {string}
+ */
+function shadowSheetCSS() {
+  return `${CONTROLLER_CSS}\n${HOST_CSS}`
+    .replace(/((?:font-size|line-height):[^;]*?) !important/g, '$1')
+    .replace(/vsc-controller(?![\w-])/g, 'vsc-controller.vsc-shadowed');
+}
+
 window.VSC = window.VSC || {};
 window.VSC.DEFAULT_CONTROLLER_CSS = DEFAULT_CONTROLLER_CSS;
 window.VSC.stripCSSImports = stripCSSImports;
 window.VSC.controllerSheetCSS = controllerSheetCSS;
 window.VSC.customSheetCSS = customSheetCSS;
+window.VSC.shadowSheetCSS = shadowSheetCSS;
 
 })();

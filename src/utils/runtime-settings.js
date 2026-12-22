@@ -15,7 +15,7 @@
  * page bundle drops them): pure code over data the page is never sent.
  */
 
-// UXP: the fork loads every module as its own classic <script> in page scope;
+// UXP: the fork runs every module as its own classic script in page scope;
 // upstream gets one esbuild IIFE around the whole bundle. This wrapper keeps
 // top-level bindings out of the page's global lexical scope, where a site
 // script declaring the same name would throw a redeclaration SyntaxError.
@@ -239,17 +239,36 @@ function normalizeRememberedSpeed(value) {
  * remembered speed when the user asked VSC to remember, else null — VSC has
  * no opinion. A remembered speed that is not in use is never sent.
  *
+ * A disabled site is off for everything embedded in it. A player in a frame
+ * has its own URL, so a rule that disables the page around it never matched
+ * (#1634: looptube.io disabled, YouTube's embed still on). Each embedding
+ * origin is therefore put to the rules as well, and a disabled first match
+ * for any of them turns VSC off here. Only "off" travels inward: an
+ * embedding site's speed is not inherited, and a rule that sets a speed for
+ * this document does not switch it back on.
+ *
  * @param {Object} stored - Settings as stored, without defaults filled in
  * @param {string} href - The document's own URL
+ * @param {string[]} [ancestorOrigins] - Origins of the documents this one is
+ *   embedded in, as `location.ancestorOrigins` lists them. Origins only: a
+ *   rule that needs a path cannot match an embedding page.
  * @returns {Object|null} `{ initialSpeed, ...preferences }`, or null when VSC
  *   is off for this document
  */
-function resolveRuntimeSettings(stored, href) {
+function resolveRuntimeSettings(stored, href, ancestorOrigins = []) {
   if (stored.enabled === false) {
     return null;
   }
-  const rule = matchSiteRule(selectSiteRules(stored), href);
+  const rules = selectSiteRules(stored);
+  const rule = matchSiteRule(rules, href);
   if (rule != null && rule.enabled === false) {
+    return null;
+  }
+  const disabledBy = (origin) => {
+    const embedderRule = matchSiteRule(rules, origin);
+    return embedderRule != null && embedderRule.enabled === false;
+  };
+  if (ancestorOrigins.some(disabledBy)) {
     return null;
   }
 

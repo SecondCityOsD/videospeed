@@ -2,7 +2,7 @@
  * Event management system for Video Speed Controller
  */
 
-// UXP: the fork loads every module as its own classic <script> in page scope;
+// UXP: the fork runs every module as its own classic script in page scope;
 // upstream gets one esbuild IIFE around the whole bundle. This wrapper keeps
 // top-level bindings out of the page's global lexical scope, where a site
 // script declaring the same name would throw a redeclaration SyntaxError.
@@ -16,6 +16,20 @@ class EventManager {
     this.config = config;
     this.actionHandler = actionHandler;
     this.listeners = new Map();
+    this.shadowRateCounts = new Map();
+    this._rateChangeHandler = (event) => {
+      const source = event || {};
+      const video = source.composedPath ? source.composedPath()[0] : source.target;
+      if (
+        source.currentTarget &&
+        video &&
+        video.getRootNode &&
+        source.currentTarget !== video.getRootNode()
+      ) {
+        return;
+      }
+      this.handleRateChange(event);
+    };
 
     // Event deduplication to prevent duplicate key processing
     this.lastKeyEventSignature = null;
@@ -27,6 +41,9 @@ class EventManager {
     // arbiter, and fight/gesture/echo state lives on the arbitration
     // adapter.
     this.arbitration = new window.VSC.SpeedArbitration(config, this);
+
+    // UXP: tells when the rate changed, as a `ratechange` can come late here.
+    this.rateWatch = new window.VSC.RateWatch();
   }
 
   /**
@@ -37,6 +54,20 @@ class EventManager {
     this.setupKeyboardShortcuts(document);
     this.setupRateChangeListener(document);
     this.setupUserGestureListener(document);
+  }
+
+  /**
+   * UXP: listen in the document of media served from this one: a blob: or
+   * data: frame has no instance of its own (docs/media-discovery.md). Its
+   * events never reach the document around it, so without this the shortcuts
+   * are dead while the frame has the focus, and speed changes made in there
+   * go unnoticed.
+   * @param {Document} doc - The media's document
+   */
+  observeFrameDocument(doc) {
+    if (this.listeners.size > 0 && !this.listeners.has(doc)) {
+      this.setupEventListeners(doc);
+    }
   }
 
   /**
@@ -58,7 +89,9 @@ class EventManager {
       // Cross-origin iframe - ignore
     }
 
-    docs.forEach((doc) => {
+    // UXP: the top document has its listeners when a frame's turn comes.
+    const unheard = docs.filter((doc) => !this.listeners.has(doc));
+    unheard.forEach((doc) => {
       const keydownHandler = (event) => this.handleKeydown(event);
       const keyupHandler = (event) => this.handleKeyup(event);
       doc.addEventListener('keydown', keydownHandler, true);
@@ -111,7 +144,7 @@ class EventManager {
     this.arbitration.classifier.observeInput(event);
 
     // Ignore keydown event if typing in an input box
-    if (this.isTypingContext(event.target)) {
+    if (this.isTypingContext(this.keyOrigin(event))) {
       return false;
     }
 
@@ -138,6 +171,9 @@ class EventManager {
       // as gesture evidence is the classifier's ruling (native speed
       // shortcuts and site signatures only, per PR #1563).
       this.arbitration.classifier.observeUnhandledKey(event);
+      if (this.arbitration.classifier.lastGestureAt === event.timeStamp) {
+        this.rateWatch.start(event, mediaElements);
+      }
       window.VSC.logger.verbose(
         `No key binding found for code=${event.code}, keyCode=${event.keyCode}`
       );
@@ -228,8 +264,25 @@ class EventManager {
   }
 
   /**
+   * The element a key event came from. This listener sits on the document,
+   * where `event.target` has been retargeted to the outermost shadow host: a
+   * text box inside a shadow root shows up as a plain element, and a shortcut
+   * would fire while the user types (#1614). `composedPath()` starts at the
+   * real origin for open shadow roots. Inside a closed root the browser hides
+   * the origin from everything outside it, so the host is all there is to
+   * test and typing there cannot be recognised.
+   * @param {KeyboardEvent} event
+   * @returns {EventTarget} The innermost target the page can see
+   * @private
+   */
+  keyOrigin(event) {
+    const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+    return path[0] || event.target;
+  }
+
+  /**
    * Check if user is typing in an input context
-   * @param {Element} target - Event target
+   * @param {Element} target - Where the key event came from (see keyOrigin)
    * @returns {boolean} True if typing context
    * @private
    */
@@ -237,6 +290,23 @@ class EventManager {
     return (
       target.nodeName === 'INPUT' || target.nodeName === 'TEXTAREA' || target.isContentEditable
     );
+  }
+
+  /**
+   * Whether a pointer/click event originated inside a VSC controller.
+   * Uses composedPath() so controllers inside another component's open shadow
+   * root are still recognized after document-level target retargeting.
+   * @param {Event} event
+   * @returns {boolean}
+   * @private
+   */
+  isControllerEvent(event) {
+    const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+    if (path.length > 0) {
+      return path.some((node) => node != null && node.localName === 'vsc-controller');
+    }
+    const target = event.target;
+    return Boolean(target && target.closest && target.closest('vsc-controller'));
   }
 
   /**
@@ -250,19 +320,18 @@ class EventManager {
    * @private
    */
   setupUserGestureListener(document) {
-    // UXP: the controller is plain DOM, so match the `.vsc-controller`
-    // wrapper class where upstream tests for its `<vsc-controller>` tag.
-    const isOwnController = (target) =>
-      !!(target && target.closest && target.closest('.vsc-controller'));
     const clickHandler = (event) => {
       // Skip clicks on our own controller (shadow host retargeted at boundary)
-      if (isOwnController(event.target)) {
+      if (this.isControllerEvent(event)) {
         return;
       }
       this.arbitration.classifier.observeClick(event, this.resolveGestureMedia(event));
+      if (window.VSC.stateManager) {
+        this.rateWatch.start(event, window.VSC.stateManager.getControlledElements());
+      }
     };
     const pointerDownHandler = (event) => {
-      if (isOwnController(event.target)) {
+      if (this.isControllerEvent(event)) {
         return;
       }
       this.arbitration.classifier.observePointerDown(event, this.resolveGestureMedia(event));
@@ -384,8 +453,7 @@ class EventManager {
    * @param {Document} document - Document to attach events to
    */
   setupRateChangeListener(document) {
-    const rateChangeHandler = (event) => this.handleRateChange(event);
-    document.addEventListener('ratechange', rateChangeHandler, true);
+    document.addEventListener('ratechange', this._rateChangeHandler, true);
 
     // Store reference for cleanup
     if (!this.listeners.has(document)) {
@@ -393,9 +461,45 @@ class EventManager {
     }
     this.listeners.get(document).push({
       type: 'ratechange',
-      handler: rateChangeHandler,
+      handler: this._rateChangeHandler,
       useCapture: true,
     });
+  }
+
+  /**
+   * Native `ratechange` is non-composed (`composed: false`), so media inside a
+   * shadow root never reaches the document capture listener. Observe the
+   * shadow root in capture phase while controlled media lives inside it.
+   * @param {Node} root - Result of video.getRootNode()
+   * @returns {ShadowRoot|null} Observed shadow root, if any
+   */
+  observeShadowRateChange(root) {
+    if (!root || !root.host || typeof root.addEventListener !== 'function') {
+      return null;
+    }
+    const count = this.shadowRateCounts.get(root) || 0;
+    if (count === 0) {
+      root.addEventListener('ratechange', this._rateChangeHandler, true);
+    }
+    this.shadowRateCounts.set(root, count + 1);
+    return root;
+  }
+
+  /**
+   * Release one controller's shadow-root `ratechange` subscription.
+   * @param {ShadowRoot|null} root
+   */
+  unobserveShadowRateChange(root) {
+    if (!root || !this.shadowRateCounts.has(root)) {
+      return;
+    }
+    const next = this.shadowRateCounts.get(root) - 1;
+    if (next <= 0) {
+      root.removeEventListener('ratechange', this._rateChangeHandler, true);
+      this.shadowRateCounts.delete(root);
+    } else {
+      this.shadowRateCounts.set(root, next);
+    }
   }
 
   /**
@@ -412,6 +516,7 @@ class EventManager {
       window.VSC.logger.debug('Skipping ratechange - no VSC controller attached');
       return;
     }
+    const changedAt = this.rateWatch.changedAt(video, event);
 
     // Echo filter: our own write coming back through the register. A
     // consumed token identifies exactly one expected echo — unlike the
@@ -483,11 +588,13 @@ class EventManager {
           media: video,
           rate: video.playbackRate,
           timeStamp: event.timeStamp,
+          changedAt,
           readyState: video.readyState,
           detail: event.detail,
         });
     this.arbitration.onExternalRate(video, event, verdict, {
       suppressRetryEcho: reactiveRewrite,
+      changedAt,
     });
   }
 
@@ -506,6 +613,15 @@ class EventManager {
     });
 
     this.listeners.clear();
+
+    this.shadowRateCounts.forEach((_count, root) => {
+      try {
+        root.removeEventListener('ratechange', this._rateChangeHandler, true);
+      } catch (e) {
+        window.VSC.logger.warn(`Failed to remove shadow ratechange listener: ${e.message}`);
+      }
+    });
+    this.shadowRateCounts.clear();
 
     this.arbitration.cleanup();
   }

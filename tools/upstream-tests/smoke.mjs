@@ -2,57 +2,53 @@
 // overlay.js order, the settings handshake, inject.js init. A sized,
 // playable <video> gets a controller; the test then drives shortcuts, site
 // resets, R/G memory, V visibility, popup messages, wheel, drag, double-click
-// reset and teardown, asserting each observable outcome.
+// reset and teardown, asserting each observable outcome. Then the fork's own
+// adaptations of the page code: players in shadow roots, frames, wheel
+// shortcuts, page navigation, and an engine without the newer web APIs.
 //   node tools/upstream-tests/smoke.mjs
 // Exits non-zero on any failed expectation or page error.
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
-import { repoRoot, overlayScripts, requireFromRunDir } from './lib.mjs';
+import { repoRoot, overlayScripts, requireFromRunDir, simulateMedia, until } from './lib.mjs';
 
 const { JSDOM } = requireFromRunDir('jsdom');
 
-async function boot(stored) {
-  const dom = new JSDOM(
-    '<!doctype html><html><head></head><body><div id="p"><video id="v" src="a.mp4"></video></div></body></html>',
-    { url: 'https://www.example.com/watch', runScripts: 'outside-only', pretendToBeVisual: true }
-  );
+/** Stop drawing frames in a window and the frames in it. */
+function stopFrames(window) {
+  const last = window.requestAnimationFrame(() => {});
+  for (let id = 1; id <= last; id++) window.cancelAnimationFrame(id);
+  window.requestAnimationFrame = () => 0;
+  for (let i = 0; i < window.length; i++) {
+    try { stopFrames(window[i]); } catch (e) { /* another origin */ }
+  }
+}
+
+/** Close a window; jsdom goes on drawing frames for a closed one. */
+function closePage(window) {
+  stopFrames(window);
+  window.close();
+}
+
+/**
+ * Open a page with `stored` as the saved settings and run the page scripts.
+ * `before(window)` prepares the page first. `video` is its #v, once that has
+ * a controller.
+ */
+async function boot(stored, { url = 'https://www.example.com/watch', body = '<div id="p"><video id="v" src="a.mp4"></video></div>', before = () => {} } = {}) {
+  const dom = new JSDOM(`<!doctype html><html><head></head><body>${body}</body></html>`, {
+    url,
+    runScripts: 'outside-only',
+    pretendToBeVisual: true,
+  });
   const { window } = dom;
   const errors = [];
   window.addEventListener('error', (e) => errors.push(`window error: ${e.message}`));
   window.console.log = () => {};
   window.console.error = (...a) => errors.push(`console.error: ${a.join(' ')}`);
 
-  // A real-looking, sized, playable media element.
-  const rates = new WeakMap();
-  const proto = window.HTMLMediaElement.prototype;
-  Object.defineProperty(proto, 'readyState', { configurable: true, get: () => 4 });
-  Object.defineProperty(proto, 'currentSrc', {
-    configurable: true,
-    get() {
-      return this.getAttribute('src') || '';
-    },
-  });
-  Object.defineProperty(proto, 'playbackRate', {
-    configurable: true,
-    get() {
-      return rates.has(this) ? rates.get(this) : 1;
-    },
-    set(v) {
-      const old = rates.has(this) ? rates.get(this) : 1;
-      rates.set(this, v);
-      if (old !== v) this.dispatchEvent(new window.Event('ratechange'));
-    },
-  });
-  window.HTMLElement.prototype.getBoundingClientRect = () => ({
-    top: 10, left: 10, width: 640, height: 360, right: 650, bottom: 370, x: 10, y: 10,
-  });
-  for (const p of ['offsetWidth', 'clientWidth']) {
-    Object.defineProperty(window.HTMLElement.prototype, p, { configurable: true, get: () => 640 });
-  }
-  for (const p of ['offsetHeight', 'clientHeight']) {
-    Object.defineProperty(window.HTMLElement.prototype, p, { configurable: true, get: () => 360 });
-  }
+  simulateMedia(window);
+  before(window);
 
   const ctx = dom.getInternalVMContext();
   // Answer the settings handshake as overlay.js's bridge does — the runtime
@@ -81,11 +77,30 @@ async function boot(stored) {
       errors.push(`${rel}: ${e.name}: ${e.message}`);
     }
   }
-  await tick(400);
-  return { window, errors, video: window.document.getElementById('v') };
+  const video = window.document.getElementById('v');
+  await until(() => window.VSC_controller && (!video || video.vsc));
+  return { window, errors, video, ctx };
 }
 
 const tick = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const press = (window, code, key, target = window.document.body) =>
+  target.dispatchEvent(
+    new window.KeyboardEvent('keydown', { code, key, keyCode: key.toUpperCase().charCodeAt(0), bubbles: true, composed: true })
+  );
+const controllerOf = (window, video) =>
+  window.VSC.ShadowDOMManager.getController(window.VSC.ShadowDOMManager.getRoot(video.vsc.div));
+/** Point at a controller until it accepts the wheel; returns a wheel turner. */
+async function hover(window, video) {
+  const controller = controllerOf(window, video);
+  controller.dispatchEvent(new window.MouseEvent('mouseenter'));
+  const entered = window.performance.now();
+  await until(() => window.performance.now() - entered > 330);
+  return (init) => {
+    const e = new window.WheelEvent('wheel', { deltaMode: 1, bubbles: true, cancelable: true, ...init });
+    controller.querySelector('.vsc-btn').dispatchEvent(e);
+    return [video.playbackRate, e.defaultPrevented];
+  };
+}
 let failures = 0;
 function expect(label, actual, wanted) {
   const ok = JSON.stringify(actual) === JSON.stringify(wanted);
@@ -98,9 +113,7 @@ function expect(label, actual, wanted) {
   const { window, errors, video } = await boot({ enabled: true, logLevel: 2, rememberSpeed: false, lastSpeed: 1 });
   const doc = window.document;
   const key = async (code, k) => {
-    doc.body.dispatchEvent(
-      new window.KeyboardEvent('keydown', { code, key: k, keyCode: k.toUpperCase().charCodeAt(0), bubbles: true })
-    );
+    press(window, code, k);
     await tick(20);
   };
   const msg = async (type, payload) => {
@@ -148,20 +161,11 @@ function expect(label, actual, wanted) {
   await msg('VSC_RESET_SPEED');
   expect('popup RESET twice restores', rate(), 2.25);
 
-  // Wheel over the controller: hover dwell, then pinch/Ctrl zoom vs a real wheel.
-  const ctrl = window.VSC.ShadowDOMManager.getController(window.VSC.ShadowDOMManager.getRoot(video.vsc.div));
-  ctrl.dispatchEvent(new window.MouseEvent('mouseenter'));
-  await tick(350);
-  const zoom = new window.WheelEvent('wheel', { deltaY: -100, deltaMode: 0, ctrlKey: true, cancelable: true });
-  ctrl.dispatchEvent(zoom);
-  await tick(20);
-  expect('Ctrl/pinch wheel is left to browser zoom (#1539)', [rate(), zoom.defaultPrevented], [2.25, false]);
-  const wheel = new window.WheelEvent('wheel', { deltaY: -100, deltaMode: 0, cancelable: true, bubbles: true });
-  ctrl.dispatchEvent(wheel);
-  await tick(20);
-  expect('wheel after hover dwell raises speed', [rate(), wheel.defaultPrevented], [2.35, true]);
+  const turn = await hover(window, video);
+  expect('the wheel is no shortcut by default: it scrolls the page', [turn({ deltaY: -3 }), turn({ deltaY: 3 })], [[2.25, false], [2.25, false]]);
 
   // Drag from the badge; the move happens on the document.
+  const ctrl = controllerOf(window, video);
   const badge = video.vsc.speedIndicator;
   const left0 = parseInt(ctrl.style.left, 10) || 0;
   const top0 = parseInt(ctrl.style.top, 10) || 0;
@@ -190,23 +194,218 @@ function expect(label, actual, wanted) {
   await tick(1300);
   expect('media added after teardown gets no controller (reload-only)', !!late.vsc, false);
   expect('no page errors in the main journey', errors, []);
-  window.close();
+  closePage(window);
 }
 
 // --- startHidden + remembered speed ------------------------------------------
 {
   const { window, errors, video } = await boot({ enabled: true, logLevel: 2, rememberSpeed: true, lastSpeed: 1.5, startHidden: true });
-  const doc = window.document;
-  expect('remembered speed applies at load', video.playbackRate, 1.5);
+  const shown = () => video.vsc.div.classList.contains('vsc-show');
+  expect('remembered speed applies at load, without showing the controller', [video.playbackRate, shown()], [1.5, false]);
   expect('startHidden hides automatically', video.vsc.div.classList.contains('vsc-hidden'), true);
-  doc.body.dispatchEvent(new window.KeyboardEvent('keydown', { code: 'KeyD', key: 'd', keyCode: 68, bubbles: true }));
-  await tick(20);
-  expect('startHidden blocks the speed flash', video.vsc.div.classList.contains('vsc-show'), false);
-  doc.body.dispatchEvent(new window.KeyboardEvent('keydown', { code: 'KeyV', key: 'v', keyCode: 86, bubbles: true }));
-  await tick(20);
+  video.playbackRate = 1;
+  expect('a correction of the site does not show it either', [video.playbackRate, shown()], [1.5, false]);
+  press(window, 'KeyD', 'd');
+  expect('a speed the user sets shows it', [video.playbackRate, shown()], [1.6, true]);
+  expect('…briefly', await until(() => !shown()), true);
+  press(window, 'KeyV', 'v');
   expect('first V shows a hidden controller', video.vsc.div.dataset.vscVisibility, 'show');
+  Object.defineProperty(video, 'readyState', { value: 0 });
+  video.removeAttribute('src');
+  video.dispatchEvent(new window.Event('emptied'));
+  expect('a player that unloads its media hides the controller', video.vsc.div.classList.contains('vsc-nosource'), true);
   expect('no page errors with startHidden', errors, []);
-  window.close();
+  closePage(window);
+}
+
+// --- Wheel shortcuts -----------------------------------------------------------
+{
+  const faster = { action: 'faster', code: 'WheelUp', keyCode: null, displayKey: 'Wheel Up', value: 0.25, force: false, predefined: false };
+  const chord = { ...faster, value: 1, modifiers: { ctrl: false, alt: true, shift: false, meta: false } };
+  const { window, errors, video } = await boot({ enabled: true, logLevel: 2, keyBindings: [faster, chord] });
+  const early = new window.WheelEvent('wheel', { deltaY: -3, deltaMode: 1, bubbles: true, cancelable: true });
+  controllerOf(window, video).dispatchEvent(new window.MouseEvent('mouseenter'));
+  controllerOf(window, video).dispatchEvent(early);
+  expect('the wheel does nothing before the pointer has rested on the controller', [video.playbackRate, early.defaultPrevented], [1, false]);
+  const turn = await hover(window, video);
+  expect('a bound direction runs its action; the other one scrolls the page', [turn({ deltaY: -3 }), turn({ deltaY: 3 })], [[1.25, true], [1.25, false]]);
+  expect('a chord is a shortcut of its own', turn({ deltaY: -3, altKey: true }), [2.25, true]);
+  expect('Ctrl/pinch wheel is left to browser zoom (#1539)', turn({ deltaY: -3, ctrlKey: true }), [2.25, false]);
+  expect('touchpad scrolling is ignored, a pixel-sized wheel notch is not', [turn({ deltaY: -8, deltaMode: 0 }), turn({ deltaY: -100, deltaMode: 0 })], [[2.25, false], [2.5, true]]);
+  expect('no page errors with wheel shortcuts', errors, []);
+  closePage(window);
+}
+
+// --- Players in shadow roots -----------------------------------------------------
+// The engine stops document sheets at a shadow boundary, so the fork keeps the
+// controller of such a player in <body>, pinned over the video.
+{
+  const { window, errors, video, ctx } = await boot(
+    { enabled: true, logLevel: 2 },
+    {
+      body: '<video id="v" src="l.mp4"></video><x-player id="x"></x-player><late-player id="y"></late-player>',
+      before(w) {
+        const root = w.document.getElementById('x').attachShadow({ mode: 'open' });
+        root.innerHTML = '<div id="box"><video src="s.mp4"></video><input id="t"></div>';
+      },
+    }
+  );
+  const doc = window.document;
+  const root = doc.getElementById('x').shadowRoot;
+  const inner = root.querySelector('video');
+  expect('a player in a shadow root is found next to an ordinary one', await until(() => inner.vsc), true);
+  const host = inner.vsc.div;
+  // Nothing is laid out here: whether it is over the video, matrix.js checks.
+  expect('its controller is pinned in <body>', [host.parentNode === doc.body, host.style.position], [true, 'fixed']);
+  press(window, 'KeyD', 'd');
+  expect('a shortcut drives both players', [inner.playbackRate, video.playbackRate], [1.1, 1.1]);
+  inner.playbackRate = 1;
+  expect('a site reset inside the shadow root is fought back', inner.playbackRate, 1.1);
+  press(window, 'KeyD', 'd', root.getElementById('t'));
+  expect('typing in a text box inside it is not a shortcut', inner.playbackRate, 1.1);
+
+  const observer = window.VSC_controller.mutationObserver;
+  await until(() => observer.awaitedDefinitions.has('late-player'));
+  new vm.Script(`customElements.define('late-player', class extends HTMLElement {
+    constructor() { super(); this.attachShadow({ mode: 'open' }).innerHTML = '<video src="z.mp4"></video>'; }
+  });`).runInContext(ctx);
+  const late = doc.getElementById('y').shadowRoot.querySelector('video');
+  expect('a player element defined later gets its controller', await until(() => late.vsc), true);
+  root.getElementById('box').remove();
+  expect('removing the player removes its controller', await until(() => !inner.vsc && !host.isConnected), true);
+  expect('no page errors with shadow roots', errors, []);
+  closePage(window);
+}
+
+// --- Frames, and pages that navigate without loading --------------------------------
+{
+  const { window, errors } = await boot(
+    { enabled: true, logLevel: 2 },
+    { body: '<video id="v" src="l.mp4"></video><iframe id="f"></iframe><div id="x"></div>' }
+  );
+  const doc = window.document;
+  const controller = window.VSC_controller;
+  const frameDoc = doc.getElementById('f').contentDocument;
+  const framed = frameDoc.createElement('video');
+  framed.setAttribute('src', 'i.mp4');
+  Object.defineProperty(framed, 'readyState', { value: 4 }); // the frame has its own prototypes
+  frameDoc.body.appendChild(framed);
+  controller.requestDeepScan(doc);
+  await until(() => !controller.deepScanRunning);
+  // Attachment follows the scan in a task of its own.
+  expect('media in an about: frame is left alone (VSC is off there)', await until(() => framed.vsc, 300), false);
+  const serves = (protocol, contentWindow = {}) =>
+    controller.mediaObserver.unmanagedFrameDocument({ contentWindow, contentDocument: { location: { protocol } } }) !== null;
+  expect('only frames out of overlay.js\'s reach are scanned from here', ['blob:', 'data:', 'http:', 'https:', 'file:', 'about:'].map((p) => serves(p)), [true, true, false, false, false, false]);
+  expect('…and not one that runs VSC itself', serves('blob:', { VSC_controller: {} }), false);
+
+  // A shadow root attached without any DOM change: only a new scan finds it.
+  doc.getElementById('x').attachShadow({ mode: 'open' }).innerHTML = '<video src="n.mp4"></video>';
+  const next = doc.getElementById('x').shadowRoot.querySelector('video');
+  const early = await until(() => next.vsc, 300);
+  window.history.pushState({}, '', '/next');
+  expect('navigating without a page load scans again, shadow roots included', [early, await until(() => next.vsc)], [false, true]);
+  expect('no page errors with frames and navigation', errors, []);
+  closePage(window);
+}
+
+// --- Sites with a handler of their own (new in 0.12.0) -------------------------------
+{
+  const instagram = await boot(
+    { enabled: true, logLevel: 2 },
+    {
+      url: 'https://www.instagram.com/reels/x/',
+      body: '<div id="shared"><div id="branch"><div><div id="vp"><video id="v" src="r.mp4"></video></div></div></div><div><div role="group"></div></div></div>',
+    }
+  );
+  expect('Instagram: the controller sits beside the click layer', instagram.video.vsc.div.parentNode.id, 'shared');
+  const times = await boot(
+    { enabled: true, logLevel: 2 },
+    {
+      url: 'https://www.nytimes.com/video/watch',
+      body: '<nyt-betamax id="n" data-testid="feed-player"></nyt-betamax>',
+      before(w) {
+        const root = w.document.getElementById('n').attachShadow({ mode: 'open' });
+        root.innerHTML = '<div data-testid="betamax-player"><div><video loop src="n.mp4"></video></div></div>';
+        root.querySelector('video').muted = true;
+      },
+    }
+  );
+  const clip = times.window.document.getElementById('n').shadowRoot.querySelector('video');
+  expect('New York Times: the muted looping player gets a controller, in <body>', [await until(() => clip.vsc), clip.vsc && clip.vsc.div.parentNode.nodeName], [true, 'BODY']);
+  press(times.window, 'KeyD', 'd');
+  expect('New York Times: shortcuts work', clip.playbackRate, 1.1);
+  expect('no page errors with site handlers', [...instagram.errors, ...times.errors], []);
+  closePage(instagram.window);
+  closePage(times.window);
+}
+
+// --- An engine that delivers ratechange late -------------------------------------------
+{
+  const late = await boot(
+    { enabled: true, logLevel: 2 },
+    {
+      before(w) {
+        const handedOver = new WeakSet();
+        w.addEventListener('ratechange', (e) => {
+          if (handedOver.has(e)) return;
+          e.stopImmediatePropagation();
+          setTimeout(() => {
+            const again = new w.Event('ratechange'); // stamped now
+            handedOver.add(again);
+            e.target.dispatchEvent(again);
+          }, 500);
+        }, true);
+        w.document.addEventListener('keydown', (e) => {
+          if (e.key === '>') w.document.getElementById('v').playbackRate = 1.5;
+        });
+      },
+    }
+  );
+  press(late.window, 'KeyD', 'd');
+  await tick(700);
+  press(late.window, 'Period', '>');
+  await tick(700);
+  expect("late events: the site's own speed key is kept", late.video.playbackRate, 1.5);
+  late.video.playbackRate = 1.25;
+  expect('late events: a change of its own is undone', [await until(() => late.video.playbackRate !== 1.25), late.video.playbackRate], [true, 1.5]);
+  expect('no page errors with late events', late.errors, []);
+  closePage(late.window);
+}
+
+// --- An engine without the newer web APIs (Pale Moon 28) -----------------------------
+{
+  const { window, errors, video } = await boot(
+    { enabled: true, logLevel: 2 },
+    {
+      before(w) {
+        delete w.Node.prototype.getRootNode;
+        delete w.Event.prototype.composedPath;
+        delete w.Element.prototype.attachShadow;
+        delete w.Element.prototype.shadowRoot;
+        Object.defineProperty(w, 'customElements', { value: undefined });
+        w.eval(`delete Promise.prototype.finally; delete Object.fromEntries; delete Object.hasOwn;
+          delete window.globalThis; delete String.prototype.replaceAll; delete String.prototype.matchAll;
+          delete Array.prototype.at;`);
+      },
+    }
+  );
+  const doc = window.document;
+  expect('old engine: the controller sits next to the video', video.vsc && video.vsc.div.parentNode.id, 'p');
+  press(window, 'KeyD', 'd');
+  expect('old engine: shortcuts work', video.playbackRate, 1.1);
+  expect('old engine: the deep scan finishes', await until(() => !window.VSC_controller.deepScanRunning), true);
+  const late = doc.createElement('video');
+  late.setAttribute('src', 'b.mp4');
+  doc.getElementById('p').appendChild(late);
+  expect('old engine: media added later is found', await until(() => late.vsc), true);
+  const { documentLane } = window.VSC_controller.mutationObserver;
+  doc.getElementById('p').appendChild(doc.createElement('i'));
+  expect('old engine: changes wait for an idle moment', await until(() => documentLane.idleCallbackId !== null), true);
+  doc.documentElement.dispatchEvent(new window.CustomEvent('VSC_MESSAGE', { detail: { type: 'VSC_TEARDOWN' } }));
+  expect('old engine: teardown cancels that and removes every controller', [documentLane.idleCallbackId, !!video.vsc, doc.querySelectorAll('vsc-controller').length], [null, false, 0]);
+  expect('old engine: no page errors', errors, []);
+  closePage(window);
 }
 
 // --- Controller CSS ------------------------------------------------------------
@@ -249,7 +448,7 @@ function expect(label, actual, wanted) {
   ];
   expect('stripCSSImports edge cases', cases.filter(([css, want]) => window.VSC.stripCSSImports(css) !== want).map(([css]) => css), []);
   expect('no page errors with the controller CSS', errors, []);
-  window.close();
+  closePage(window);
 }
 
 console.log(failures ? `\n${failures} expectation(s) FAILED` : '\nall expectations passed');

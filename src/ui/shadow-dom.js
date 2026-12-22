@@ -1,13 +1,20 @@
 /**
  * Controller DOM creation and management — UXP version (plain DOM, no Shadow DOM)
  *
- * Tracks upstream 0.11.1 ui/shadow-dom.js. Upstream builds each controller
+ * Tracks upstream 0.12.0 ui/shadow-dom.js. Upstream builds each controller
  * inside an open shadow root on the <vsc-controller> host; the fork builds the
  * same element tree as light DOM inside a `.vsc-controller-inner` container
  * (the shadow-root stand-in). Its CSS (CONTROLLER_CSS in
  * styles/controller-css-defaults.js, selectors rooted at the host class for a
  * (0, 3, 0) specificity floor) is not added from here: overlay.js loads it
  * into the document as an author sheet the page cannot remove.
+ *
+ * Upstream's `hostCSS` option (a site handler's own `:host` rules, for a
+ * controller placed inside the page's shadow root) is accepted and not used:
+ * VideoController keeps such controllers in <body>, pinned over the video,
+ * because document sheets stop at a shadow boundary.
+ *
+ * Upstream's calculatePosition() lives in controller-placement.js.
  *
  * Element mapping (upstream → fork):
  *   shadow root          → div.vsc-controller-inner   (getRoot)
@@ -151,24 +158,6 @@ class ShadowDOMManager {
     if (indicator) {
       indicator.textContent = window.VSC.Constants.formatSpeed(speed);
     }
-  }
-
-  /**
-   * Calculate position for controller based on video element
-   * @param {HTMLVideoElement} video - Video element
-   * @returns {Object} Position object with top and left properties
-   */
-  static calculatePosition(video) {
-    const rect = video.getBoundingClientRect();
-
-    // getBoundingClientRect is relative to the viewport; style coordinates
-    // are relative to offsetParent, so we adjust for that here. offsetParent
-    // can be null if the video has `display: none` or is not yet in the DOM.
-    const offsetRect = video.offsetParent ? video.offsetParent.getBoundingClientRect() : null;
-    const top = `${Math.max(rect.top - ((offsetRect && offsetRect.top) || 0), 0)}px`;
-    const left = `${Math.max(rect.left - ((offsetRect && offsetRect.left) || 0), 0)}px`;
-
-    return { top, left };
   }
 }
 

@@ -3,7 +3,7 @@
  *
  */
 
-// UXP: the fork loads every module as its own classic <script> in page scope;
+// UXP: the fork runs every module as its own classic script in page scope;
 // upstream gets one esbuild IIFE around the whole bundle. This wrapper keeps
 // top-level bindings out of the page's global lexical scope, where a site
 // script declaring the same name would throw a redeclaration SyntaxError.
@@ -49,6 +49,21 @@ class VideoController {
     } else {
       window.VSC.logger.error('StateManager not available during VideoController initialization');
     }
+
+    // Native `ratechange` is non-composed and stops at a shadow boundary;
+    // register capture observation on any enclosing shadow root BEFORE
+    // initializeSpeed() writes playbackRate so the echo token is consumed.
+    const eventManager = this.actionHandler && this.actionHandler.eventManager;
+    if (eventManager && eventManager.observeFrameDocument) {
+      eventManager.observeFrameDocument(target.ownerDocument);
+    }
+    this.rateChangeRoot =
+      (eventManager &&
+        eventManager.observeShadowRateChange &&
+        eventManager.observeShadowRateChange(
+          typeof target.getRootNode === 'function' ? target.getRootNode() : undefined
+        )) ||
+      null;
 
     // Initialize speed
     this.initializeSpeed();
@@ -147,9 +162,7 @@ class VideoController {
     // Apply all CSS classes at once to prevent race condition flash
     const cssClasses = ['vsc-controller'];
 
-    // Only hide controller if video has no source AND is not ready/functional
-    // This prevents hiding controllers for live streams or dynamically loaded videos
-    if (!this.video.currentSrc && !this.video.src && this.video.readyState < 2) {
+    if (this.hasNoSource()) {
       cssClasses.push('vsc-nosource');
     }
 
@@ -167,6 +180,13 @@ class VideoController {
     // Adding inline position here would defeat CSS site overrides via specificity.
     wrapper.style.cssText = 'z-index: 9999999 !important;';
 
+    // Resolve site-specific positioning up front so optional :host rules can
+    // be included in the controller's own shadow stylesheet before insertion.
+    const positioning = window.VSC.siteHandlerManager.getControllerPosition(
+      this.parent,
+      this.video
+    );
+
     // Create shadow DOM with placeholder position (set after insertion)
     const shadow = window.VSC.ShadowDOMManager.createShadowDOM(wrapper, {
       top: '0px',
@@ -174,31 +194,25 @@ class VideoController {
       speed: speed,
       opacity: this.config.settings.controllerOpacity,
       buttonSize: this.config.settings.controllerButtonSize,
+      hostCSS: positioning.hostCSS,
     });
 
     // Set up control events
-    this.controlsManager.setupControlEvents(shadow, this.video);
+    this.controlsManager.setupControlEvents(shadow);
 
     // Store speed indicator reference
     this.speedIndicator = window.VSC.ShadowDOMManager.getSpeedIndicator(shadow);
 
     // Insert into DOM FIRST — position calculation needs the wrapper in the DOM
-    this.insertIntoDOM(document, wrapper);
+    this.insertIntoDOM(document, wrapper, positioning);
 
-    // THEN compute position based on actual DOM state.
-    // If a CSS override sets the wrapper to position:relative (e.g. YouTube, Netflix),
-    // the inner controller stays at (0,0) and the CSS nudge handles placement.
-    // Otherwise (wrapper is absolute), compute coordinates for generic sites.
-    // UXP: a host re-parented to <body> by the transformed-ancestor escape
-    // (insertIntoDOM) is already pinned to the video's viewport rect, so the
-    // inner controller stays at 0,0 there or it would be offset twice.
-    const computedPosition = getComputedStyle(wrapper).position;
-    if (computedPosition !== 'relative' && !this._viewportUpdate) {
-      const position = window.VSC.ShadowDOMManager.calculatePosition(this.video);
-      const innerController = window.VSC.ShadowDOMManager.getController(shadow);
-      innerController.style.top = position.top;
-      innerController.style.left = position.left;
-    }
+    // UXP: THEN move it over the video and keep it there. Upstream measures the
+    // place here once; see ui/controller-placement.js, which also puts the
+    // controller back if the page throws it out.
+    this.placement = new window.VSC.ControllerPlacement(this.video, wrapper, () => {
+      this.parent = this.video.parentElement || this.parent;
+      this.insertIntoDOM(document, wrapper);
+    });
 
     window.VSC.logger.debug('initializeControls End');
     return wrapper;
@@ -208,34 +222,22 @@ class VideoController {
    * Insert controller into DOM with site-specific positioning
    * @param {Document} document - Document object
    * @param {HTMLElement} wrapper - Wrapper element to insert
+   * @param {Object} [resolvedPositioning] - Pre-resolved positioning info
    * @private
    */
-  insertIntoDOM(document, wrapper) {
+  insertIntoDOM(document, wrapper, resolvedPositioning) {
     const fragment = document.createDocumentFragment();
     fragment.appendChild(wrapper);
 
     // Get site-specific positioning information
-    const positioning = window.VSC.siteHandlerManager.getControllerPosition(
-      this.parent,
-      this.video
-    );
+    const positioning =
+      resolvedPositioning ||
+      window.VSC.siteHandlerManager.getControllerPosition(this.parent, this.video);
 
-    // UXP: VORAPIS-V3 / hostile-userscript escape hatch.
-    //
-    // If any ancestor of the planned insertion point has a CSS `transform`
-    // (other than `none`) or a non-default `zoom`, our absolutely-positioned
-    // controller is rendered inside that transformed subtree and visually
-    // scaled to match. No CSS rule applied to the child can override this —
-    // transform composes onto descendants by definition. The only way out is
-    // to insert outside the transformed subtree entirely. We re-parent to
-    // document.body and switch to fixed positioning with viewport-relative
-    // coordinates computed from the video's getBoundingClientRect.
-    if (this._hasTransformedAncestor(positioning.insertionPoint, document)) {
-      window.VSC.logger.warn(
-        'Transformed ancestor detected — re-parenting controller to document.body'
-      );
-      document.body.appendChild(fragment);
-      this._setupViewportTracking(wrapper);
+    // UXP: in some places the controller would be unstyled or distorted.
+    if (window.VSC.ControllerPlacement.mustEscape(positioning.insertionPoint)) {
+      window.VSC.ControllerPlacement.pin(wrapper, document);
+      window.VSC.logger.debug('Controller placed in document.body, pinned over the video');
       return;
     }
 
@@ -261,142 +263,6 @@ class VideoController {
   }
 
   /**
-   * Walk up from an element checking each ancestor's computed style for
-   * a non-default `transform` or `zoom`. Returns true if any is found.
-   * Stops at document.documentElement.
-   * @private
-   */
-  _hasTransformedAncestor(el, doc) {
-    let node = el;
-    const root = doc.documentElement;
-    while (node && node !== root) {
-      let style;
-      try {
-        style = node.ownerDocument.defaultView.getComputedStyle(node);
-      } catch (e) {
-        return false;
-      }
-      if (style.transform && style.transform !== 'none') {
-        return true;
-      }
-      // `zoom` is non-standard but widely shipped. Computed value is the
-      // resolved number or 'normal'.
-      if (style.zoom && style.zoom !== '1' && style.zoom !== 'normal') {
-        return true;
-      }
-      node = node.parentElement;
-    }
-    return false;
-  }
-
-  /**
-   * Switch the wrapper to viewport-relative positioning and keep it pinned
-   * to the video's on-screen rect via getBoundingClientRect updates on
-   * scroll/resize/ResizeObserver tick + a 500 ms interval as a safety net
-   * for animated ancestor transforms.
-   *
-   * Takes the wrapper explicitly: this runs from insertIntoDOM() while
-   * initializeControls() is still building the controller, before the
-   * constructor has assigned this.div (reading this.div here made the whole
-   * escape a silent no-op).
-   *
-   * Tracked timers/observers are stored on `this` so `remove()` can clean
-   * them up.
-   * @param {HTMLElement} wrapper - Controller wrapper just inserted into <body>
-   * @private
-   */
-  _setupViewportTracking(wrapper) {
-    if (!wrapper) return;
-
-    // position:fixed escapes ancestor `transform` only if no ancestor of the
-    // fixed element has transform/filter/perspective — by inserting into
-    // document.body we've ensured that.
-    wrapper.style.setProperty('position', 'fixed', 'important');
-
-    // Start at the viewport origin; update() pins it to the video below.
-    wrapper.style.setProperty('top', '0px', 'important');
-    wrapper.style.setProperty('left', '0px', 'important');
-
-    const update = () => {
-      try {
-        if (!this.video || !this.video.isConnected) return;
-        const rect = this.video.getBoundingClientRect();
-        if (rect.width === 0 || rect.height === 0) return;
-        wrapper.style.setProperty('top', rect.top + 'px', 'important');
-        wrapper.style.setProperty('left', rect.left + 'px', 'important');
-      } catch (e) {
-        // video may have been removed; let remove() clean up later
-      }
-    };
-
-    // rAF-coalesced wrapper for the high-frequency listeners (scroll, resize,
-    // ResizeObserver): at most one getBoundingClientRect + style write per
-    // frame instead of one per event, so fast scrolling can't thrash layout.
-    let rafPending = false;
-    const scheduleUpdate = () => {
-      if (rafPending) return;
-      rafPending = true;
-      const run = () => {
-        rafPending = false;
-        update();
-      };
-      if (window.requestAnimationFrame) {
-        window.requestAnimationFrame(run);
-      } else {
-        window.setTimeout(run, 16);
-      }
-    };
-
-    update();
-
-    // The listeners are added with scheduleUpdate; remove() removes the same
-    // reference, so this must stay scheduleUpdate (not update).
-    this._viewportUpdate = scheduleUpdate;
-
-    // scroll: use capture so we catch any scrollable ancestor's scroll too
-    window.addEventListener('scroll', scheduleUpdate, true);
-    window.addEventListener('resize', scheduleUpdate);
-
-    if (typeof window.ResizeObserver === 'function') {
-      try {
-        this._resizeObserver = new window.ResizeObserver(scheduleUpdate);
-        this._resizeObserver.observe(this.video);
-      } catch (e) {
-        // ResizeObserver not available on this Pale Moon build
-      }
-    }
-
-    // Fullscreen escape. When the site fullscreens its player container, a
-    // controller parented to <body> sits OUTSIDE the fullscreened subtree and
-    // becomes invisible — exactly when the user wants speed control. On
-    // fullscreenchange, move the wrapper into the fullscreen element, and back
-    // to <body> on exit. (Goanna exposes both prefixed and unprefixed APIs.)
-    const onFsChange = () => {
-      try {
-        const fsEl = document.fullscreenElement || document.mozFullScreenElement || null;
-        if (fsEl && wrapper.parentNode !== fsEl) {
-          fsEl.appendChild(wrapper);
-        } else if (!fsEl && wrapper.parentNode !== document.body) {
-          document.body.appendChild(wrapper);
-        }
-        update();
-      } catch (e) {
-        // ignored
-      }
-    };
-    this._fsChange = onFsChange;
-    document.addEventListener('fullscreenchange', onFsChange, true);
-    document.addEventListener('mozfullscreenchange', onFsChange, true);
-
-    // Fallback poll — covers animated transforms and ancestor mutations the
-    // observer/scroll listeners don't catch. 500 ms is unnoticeable and the
-    // work is cheap (a getBoundingClientRect plus two style writes).
-    this._viewportPoll = setInterval(update, 500);
-
-    window.VSC.logger.debug('Controller using viewport tracking (transformed-ancestor escape)');
-  }
-
-  /**
    * Set up event handlers for media events
    * @private
    */
@@ -413,6 +279,12 @@ class VideoController {
         this.arbitration.classifier.observeSeek(this.video, event.timeStamp);
       }
     };
+    // A user-driven seek also starts a fresh fight budget (#1617): per-seek
+    // rate resets must not add up to a surrender across separate seeks.
+    this.handleSeeking = (event) => {
+      this.handleSeekEvidence(event);
+      this.arbitration.onUserSeek(this.video, event.timeStamp);
+    };
     this.handleSeek = (event) => {
       this.handleSeekEvidence(event);
       if (event.target.readyState < 2) {
@@ -421,22 +293,63 @@ class VideoController {
       mediaEventAction.call(this, event);
     };
     this.handleMediaInit = (event) => {
+      this.syncSourceAvailability();
       this.arbitration.clearEchoTransaction(this.video);
       if (this.arbitration.classifier) {
         this.arbitration.classifier.observeMediaInit(this.video, event.timeStamp);
       }
     };
+    // `emptied` is the only signal when a page unloads media by clearing the
+    // source and calling load(): no `loadstart` follows, because nothing loads.
+    this.handleEmptied = () => this.syncSourceAvailability();
 
     // `seeking` covers resets during an active seek; `seeked` refreshes the
     // evidence window after slow seeks while retaining its lifecycle restore.
     // `loadstart` marks a resource boundary on a reused element; ordinary MSE
     // representation switches need not emit it.
     this.video.addEventListener('play', this.handlePlay);
-    this.video.addEventListener('seeking', this.handleSeekEvidence);
+    this.video.addEventListener('seeking', this.handleSeeking);
     this.video.addEventListener('seeked', this.handleSeek);
     this.video.addEventListener('loadstart', this.handleMediaInit);
+    this.video.addEventListener('emptied', this.handleEmptied);
 
-    window.VSC.logger.debug('Added media event handlers: play, seeking, seeked, loadstart');
+    window.VSC.logger.debug(
+      'Added media event handlers: play, seeking, seeked, loadstart, emptied'
+    );
+  }
+
+  /**
+   * Whether the element has nothing to play and nothing it could load.
+   *
+   * Asks what the element could load (src attribute, srcObject, <source>
+   * children), not `currentSrc`: browsers keep `currentSrc` pointing at the
+   * last resource after a page unloads it (removeAttribute('src') or src = '',
+   * then load()), so it reports a source on an element that has none. Players
+   * that keep a spent ad element next to the content element do exactly that.
+   *
+   * Media that already has data stays available whatever its attributes say:
+   * removing `src` without load() leaves the old resource playing.
+   * @returns {boolean}
+   * @private
+   */
+  hasNoSource() {
+    const video = this.video;
+    if (video.readyState >= 2) {
+      return false;
+    }
+    return !video.getAttribute('src') && !video.srcObject && !video.querySelector('source');
+  }
+
+  /**
+   * Re-derive `vsc-nosource` from the element's current state. The class is
+   * the final hide in the shadow CSS, so a speed-change flash cannot reveal
+   * the controller of unloaded media.
+   * @private
+   */
+  syncSourceAvailability() {
+    if (this.div) {
+      this.div.classList.toggle('vsc-nosource', this.hasNoSource());
+    }
   }
 
   /**
@@ -446,23 +359,15 @@ class VideoController {
   setupMutationObserver() {
     this.targetObserver = new MutationObserver((mutations) => {
       mutations.forEach((mutation) => {
-        if (
-          mutation.type === 'attributes' &&
-          (mutation.attributeName === 'src' || mutation.attributeName === 'currentSrc')
-        ) {
+        if (mutation.type === 'attributes' && mutation.attributeName === 'src') {
           window.VSC.logger.debug('Mutation of A/V element detected');
-          const controller = this.div;
-          if (!mutation.target.src && !mutation.target.currentSrc) {
-            controller.classList.add('vsc-nosource');
-          } else {
-            controller.classList.remove('vsc-nosource');
-          }
+          this.syncSourceAvailability();
         }
       });
     });
 
     this.targetObserver.observe(this.video, {
-      attributeFilter: ['src', 'currentSrc'],
+      attributeFilter: ['src'],
     });
   }
 
@@ -479,25 +384,10 @@ class VideoController {
       this.div.flashTimer = undefined;
     }
 
-    // UXP: tear down viewport tracking if the transformed-ancestor escape
-    // activated it.
-    if (this._viewportUpdate) {
-      window.removeEventListener('scroll', this._viewportUpdate, true);
-      window.removeEventListener('resize', this._viewportUpdate);
-      this._viewportUpdate = null;
-    }
-    if (this._resizeObserver) {
-      try { this._resizeObserver.disconnect(); } catch (e) { /* ignored */ }
-      this._resizeObserver = null;
-    }
-    if (this._viewportPoll) {
-      clearInterval(this._viewportPoll);
-      this._viewportPoll = null;
-    }
-    if (this._fsChange) {
-      document.removeEventListener('fullscreenchange', this._fsChange, true);
-      document.removeEventListener('mozfullscreenchange', this._fsChange, true);
-      this._fsChange = null;
+    // UXP: stop following the video, and stop putting the element back.
+    if (this.placement) {
+      this.placement.release();
+      this.placement = null;
     }
 
     // Remove DOM element
@@ -514,13 +404,18 @@ class VideoController {
       this.video.removeEventListener('seeked', this.handleSeek);
       this.handleSeek = null;
     }
-    if (this.handleSeekEvidence) {
-      this.video.removeEventListener('seeking', this.handleSeekEvidence);
-      this.handleSeekEvidence = null;
+    if (this.handleSeeking) {
+      this.video.removeEventListener('seeking', this.handleSeeking);
+      this.handleSeeking = null;
     }
+    this.handleSeekEvidence = null;
     if (this.handleMediaInit) {
       this.video.removeEventListener('loadstart', this.handleMediaInit);
       this.handleMediaInit = null;
+    }
+    if (this.handleEmptied) {
+      this.video.removeEventListener('emptied', this.handleEmptied);
+      this.handleEmptied = null;
     }
     if (this.handleLoadedMetadata) {
       this.video.removeEventListener('loadedmetadata', this.handleLoadedMetadata);
@@ -539,12 +434,13 @@ class VideoController {
 
     // Release per-media conflict/timer/echo state before detaching the
     // controller reference that EventManager uses to identify controlled media.
-    const arbitration =
-      this.actionHandler &&
-      this.actionHandler.eventManager &&
-      this.actionHandler.eventManager.arbitration;
-    if (arbitration) {
-      arbitration.release(this.video);
+    const eventManager = this.actionHandler && this.actionHandler.eventManager;
+    if (eventManager && eventManager.unobserveShadowRateChange) {
+      eventManager.unobserveShadowRateChange(this.rateChangeRoot);
+    }
+    this.rateChangeRoot = null;
+    if (eventManager && eventManager.arbitration) {
+      eventManager.arbitration.release(this.video);
     }
 
     // Remove reference from video element

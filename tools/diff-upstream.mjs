@@ -9,15 +9,14 @@
 //
 //   node tools/diff-upstream.mjs [<upstream-src>] [<fork-src>]
 //
-// Defaults: ../videospeed-0.11.2/src next to this repository, and ./src.
+// Defaults: upstreamRoot (upstream-tests/lib.mjs) and this repository's src/.
 // Exits non-zero on any divergence. Takes ~20 s.
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
-import { fileURLToPath } from 'node:url';
+import { repoRoot, upstreamRoot } from './upstream-tests/lib.mjs';
 
-const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const UP = path.resolve(process.argv[2] || path.join(repoRoot, '..', 'videospeed-0.11.2', 'src'));
+const UP = path.resolve(process.argv[2] || path.join(upstreamRoot, 'src'));
 const FORK = path.resolve(process.argv[3] || path.join(repoRoot, 'src'));
 const FILES = [
   'core/arbiter.js',
@@ -151,7 +150,7 @@ differential('SpeedArbiter', 3000, ({ VSC }, rng, log) => {
 // ---- ControllerVisibility (exhaustive) ------------------------------------
 differential('ControllerVisibility', 1, ({ VSC }, rng, log) => {
   const CV = VSC.ControllerVisibility;
-  log.push(['consts', CV.OVERRIDES, CV.FLASH, CV.MEDIA_TYPES, CV.EVENTS]);
+  log.push(['consts', CV.OVERRIDES, CV.FLASH, CV.EVENTS]);
   const bools = [true, false];
   const values = [true, false, undefined, 'x'];
   for (const attached of bools)
@@ -161,28 +160,26 @@ differential('ControllerVisibility', 1, ({ VSC }, rng, log) => {
           for (const siteAutohide of bools)
             for (const hostHidden of bools)
               for (const flash of Object.values(CV.FLASH))
-                for (const startHidden of bools)
-                  for (const mediaType of Object.values(CV.MEDIA_TYPES)) {
-                    const s = {
-                      attached,
-                      override,
-                      automaticHidden,
-                      noSource,
-                      siteAutohide,
-                      hostHidden,
-                      flash,
-                      startHidden,
-                      mediaType,
-                    };
-                    attempt(log, 'create', () => CV.createState(s));
-                    attempt(log, 'visible', () => CV.isVisible(s));
-                    attempt(log, 'allowsFlash', () => CV.allowsFlash(s));
-                    for (const type of [...Object.values(CV.EVENTS), 'BOGUS'])
-                      for (const value of values)
-                        attempt(log, 'step', () =>
-                          CV.step(s, { type, value, renderedVisible: value })
-                        );
-                  }
+                for (const startHidden of bools) {
+                  const s = {
+                    attached,
+                    override,
+                    automaticHidden,
+                    noSource,
+                    siteAutohide,
+                    hostHidden,
+                    flash,
+                    startHidden,
+                  };
+                  attempt(log, 'create', () => CV.createState(s));
+                  attempt(log, 'visible', () => CV.isVisible(s));
+                  attempt(log, 'allowsFlash', () => CV.allowsFlash(s));
+                  for (const type of [...Object.values(CV.EVENTS), 'BOGUS'])
+                    for (const value of values)
+                      attempt(log, 'step', () =>
+                        CV.step(s, { type, value, renderedVisible: value })
+                      );
+                }
   for (const input of [null, undefined, 0, '', {}, { attached: false }, { startHidden: 1 }, { override: 'hide' }]) {
     attempt(log, 'allowsFlash', () => CV.allowsFlash(input));
   }
@@ -315,7 +312,12 @@ differential('SpeedArbitration', 1500, ({ VSC, clock, advance }, rng, log) => {
     syncIndicator(video, speed) {
       log.push(['sync', video.id, speed]);
     },
+    acknowledgeUserSpeed(video) {
+      log.push(['acknowledge', video.id]);
+    },
   };
+  // The adapter treats this one as optional.
+  if (rng() < 0.2) delete actionHandler.acknowledgeUserSpeed;
   const eventManager = pick(rng, [{ actionHandler }, { actionHandler }, { actionHandler: null }, null]);
   const sa = new SA(config, eventManager);
   log.push(['rules', sa.classifier.rules]);
@@ -374,6 +376,7 @@ differential('SpeedArbitration', 1500, ({ VSC, clock, advance }, rng, log) => {
       v.playbackRate = pick(rng, rates);
       sa.onExternalRate(v, makeEvent(), pick(rng, ['TEMPORARY_OVERRIDE', 'USER_INTENT', 'AUTONOMOUS']));
     },
+    () => sa.onUserSeek(pick(rng, videos), clock.now),
     () => sa.lifecycleTarget(pick(rng, videos)),
     () => (rng() < 0.3 ? sa.release(pick(rng, videos)) : undefined),
     () => (rng() < 0.05 ? sa.cleanup() : undefined),
@@ -387,7 +390,8 @@ differential('SpeedArbitration', 1500, ({ VSC, clock, advance }, rng, log) => {
   for (let i = 0; i < 100; i++) {
     const op = Math.floor(rng() * ops.length);
     attempt(log, `op${op}`, ops[op]);
-    log.push(['rates', videos.map((v) => v.playbackRate), sa.authorityEpoch, sa.echoTransactions.size]);
+    const fights = videos.map((v) => (sa.conflicts.get(v) || {}).fightCount);
+    log.push(['rates', videos.map((v) => v.playbackRate), sa.authorityEpoch, sa.echoTransactions.size, fights, clock.timers.size]);
   }
 });
 

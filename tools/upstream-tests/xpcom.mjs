@@ -77,9 +77,16 @@ export function makePrefs(userPrefs = {}) {
   const Services = {
     prefs: { getBranch: () => branch },
     scriptloader: {
+      // Into a chrome-side scope, or into a page (bridge.mjs gives its windows
+      // a runScript).
       loadSubScript(url, scope) {
         const rel = url.replace('resource://videospeed/', '');
-        vm.runInNewContext(fs.readFileSync(path.join(repoRoot, 'src', rel), 'utf8'), scope);
+        const text = fs.readFileSync(path.join(repoRoot, 'src', rel), 'utf8');
+        if (scope.runScript) {
+          scope.runScript(rel, text);
+        } else {
+          vm.runInNewContext(text, scope);
+        }
       },
     },
   };

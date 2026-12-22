@@ -2,7 +2,7 @@
  * Base class for site-specific handlers
  */
 
-// UXP: the fork loads every module as its own classic <script> in page scope;
+// UXP: the fork runs every module as its own classic script in page scope;
 // upstream gets one esbuild IIFE around the whole bundle. This wrapper keeps
 // top-level bindings out of the page's global lexical scope, where a site
 // script declaring the same name would throw a redeclaration SyntaxError.
@@ -98,11 +98,23 @@ class BaseSiteHandler {
   }
 
   /**
-   * Check if video element should be ignored
+   * Check if video element should be ignored.
+   *
+   * Default policy ignores gif-like videos: muted looping videos with no
+   * native controls (animated stickers/GIFs on Telegram, X, Imgur, etc.).
+   * Subclasses that add site-specific exclusions should preserve this baseline
+   * via `if (super.shouldIgnoreVideo(video)) return true;`; subclasses whose
+   * real player uses `loop + muted` markup can return `false` before calling
+   * `super.shouldIgnoreVideo(video)`.
+   *
    * @param {HTMLMediaElement} video - Video element
    * @returns {boolean} True if video should be ignored
    */
-  shouldIgnoreVideo(_video) {
+  shouldIgnoreVideo(video) {
+    if (video.tagName === 'VIDEO' && video.loop && video.muted && !video.controls) {
+      window.VSC.logger.debug('Video ignored: gif-video pattern (loop + muted + no controls)');
+      return true;
+    }
     return false;
   }
 

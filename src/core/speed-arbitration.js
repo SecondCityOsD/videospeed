@@ -8,7 +8,7 @@
  * authority epoch, lazily resetting every media's old suppression state.
  */
 
-// UXP: the fork loads every module as its own classic <script> in page scope;
+// UXP: the fork runs every module as its own classic script in page scope;
 // upstream gets one esbuild IIFE around the whole bundle. This wrapper keeps
 // top-level bindings out of the page's global lexical scope, where a site
 // script declaring the same name would throw a redeclaration SyntaxError.
@@ -66,8 +66,9 @@ class SpeedArbitration {
 
   /**
    * Record an extension-issued register write for the media-local echo filter.
-   * A causally proven feedback-loop retry may hide its echo from page listeners;
-   * ordinary writes remain observable.
+   * A silent correction (a repeat within one fight, or the retry after a
+   * causally proven veto) hides its echo from page listeners; every other
+   * write remains observable.
    * @param {HTMLMediaElement} video
    * @param {number} rate
    * @param {{suppressPropagation?: boolean}} [options]
@@ -444,9 +445,9 @@ class SpeedArbitration {
    * @param {HTMLMediaElement} video
    * @param {Event} event
    * @param {string} verdict
-   * @param {{suppressRetryEcho?: boolean}} [options]
+   * @param {{suppressRetryEcho?: boolean, changedAt?: number}} [options]
    */
-  onExternalRate(video, event, verdict, { suppressRetryEcho = false } = {}) {
+  onExternalRate(video, event, verdict, { suppressRetryEcho = false, changedAt } = {}) {
     const A = window.VSC.SpeedArbiter;
     const IC = window.VSC.IntentClassifier;
     const rawRate = video.playbackRate;
@@ -464,7 +465,7 @@ class SpeedArbitration {
     // so a deliberate native choice can supersede the hold.
     const strongUserIntent =
       verdict === IC.VERDICTS.USER_INTENT &&
-      this.classifier.hasStrongIntent({ media: video, timeStamp: event.timeStamp });
+      this.classifier.hasStrongIntent({ media: video, timeStamp: event.timeStamp, changedAt });
     // Once a physical terminal event scheduled its fallback, the next normal
     // ratechange belongs to that release—even if its click joins a prior menu
     // click into a strong sequence. Before a terminal, explicit strong speed
@@ -534,6 +535,9 @@ class SpeedArbitration {
       this.applyState(this.conflictFor(video), next);
       if (actionHandler) {
         actionHandler.syncIndicator(video, adopted);
+        if (actionHandler.acknowledgeUserSpeed != null) {
+          actionHandler.acknowledgeUserSpeed(video);
+        }
       }
       return;
     }
@@ -542,12 +546,17 @@ class SpeedArbitration {
 
     if (next.fightCount > previousFightCount) {
       this.armFightTimer(conflict);
+      // The arbiter marks every correction after a fight's first as silent;
+      // a causally proven synchronous veto needs no announced attempt at all.
+      const silent =
+        suppressRetryEcho ||
+        effects.some((entry) => entry.type === A.EFFECTS.WRITE && entry.silent);
       window.VSC.logger.info(
-        `Fight detection: attempt ${next.fightCount}, site rate ${rawRate} -> re-applying ${state.desired} (input ${inputAge}ms ago)`
+        `Fight detection: attempt ${next.fightCount}, site rate ${rawRate} -> re-applying ${state.desired}${silent ? ' silently' : ''} (input ${inputAge}ms ago)`
       );
       if (actionHandler) {
         actionHandler.writeRate(video, state.desired, {
-          suppressEchoPropagation: suppressRetryEcho,
+          suppressEchoPropagation: silent,
         });
       }
       event.stopImmediatePropagation();
@@ -569,6 +578,43 @@ class SpeedArbitration {
     if (actionHandler) {
       actionHandler.syncIndicator(video, rawRate);
     }
+  }
+
+  /**
+   * A seek the user just drove opens a fresh exchange for this media.
+   *
+   * Players commonly reset playbackRate to 1.0 as a side effect of every
+   * seek. Each reset costs one fight, and the fight window only expires after
+   * FIGHT_WINDOW_MS of quiet, so a viewer mashing "skip 10s" or clicking
+   * around the timeline chains five resets into one "war" and VSC surrenders
+   * locally (#1617). Those resets are not one escalating conflict; each is
+   * one correction for one seek. Expiring the window at the seek boundary
+   * keeps MAX_FIGHT bounding a genuine ping-pong inside a single seek while
+   * no longer summing unrelated seeks.
+   *
+   * Gated on recent user input: a page that seeks on its own (catch-up,
+   * ad stitching) and keeps resetting is the machine war the budget exists
+   * to end, so autonomous seeks keep the legacy accounting. Surrendered
+   * media are not revived here: expiry only resets the count, never the
+   * phase, matching the FightWindowExpire action in SpeedArbiter.tla, which
+   * may already fire at any moment.
+   *
+   * @param {HTMLMediaElement} video
+   * @param {number} timeStamp - the `seeking` event's timeStamp
+   */
+  onUserSeek(video, timeStamp) {
+    const conflict = this.conflicts.get(video);
+    if (!conflict || conflict.epoch !== this.authorityEpoch || conflict.fightCount === 0) {
+      return;
+    }
+    if (this.classifier.isQuietContext(timeStamp)) {
+      return;
+    }
+    const A = window.VSC.SpeedArbiter;
+    const { state } = this.stateFor(video);
+    const { state: next } = A.step(state, { type: A.EVENTS.FIGHT_WINDOW_EXPIRE });
+    this.clearFightTimer(conflict);
+    this.applyState(conflict, next);
   }
 
   /**

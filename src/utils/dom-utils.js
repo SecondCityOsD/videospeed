@@ -2,7 +2,7 @@
  * DOM utility functions for Video Speed Controller
  */
 
-// UXP: the fork loads every module as its own classic <script> in page scope;
+// UXP: the fork runs every module as its own classic script in page scope;
 // upstream gets one esbuild IIFE around the whole bundle. This wrapper keeps
 // top-level bindings out of the page's global lexical scope, where a site
 // script declaring the same name would throw a redeclaration SyntaxError.
@@ -82,6 +82,98 @@ window.VSC.DomUtils.findVideoParent = function (element) {
   return parentElement;
 };
 
+// UXP: upstream starts once the page has finished loading, so that a page
+// framework is done with its own startup before a controller is inserted. A
+// page can play video for a long time before that (Twitch, YouTube, TED), or
+// never get there, so loading may hold the start back for this long at most.
+// Should a framework redraw its page after all, the controller comes back
+// (VideoMutationObserver for a new video, ControllerPlacement for the old).
+const START_LIMIT_MS = 2000;
+
+// UXP: the longest wait for an idle moment (see whenIdle).
+const IDLE_LIMIT_MS = 500;
+
+/**
+ * UXP: setTimeout() that keeps time on a busy page. Goanna runs a page's timers
+ * only when little else is waiting: on ted.com and nytimes.com they came up to
+ * 15 seconds late while the page was still drawing its frames. So every frame
+ * looks at the clock, too. The timer alone counts where nothing is drawn, as in
+ * a background tab.
+ * @param {number} ms - Delay
+ * @param {Function} callback - Called once, without arguments
+ * @returns {Function} Cancels the call
+ */
+window.VSC.DomUtils.after = function (ms, callback) {
+  const hasFrames = typeof window.requestAnimationFrame === 'function';
+  const due = Date.now() + ms;
+  let timer;
+  let frameId;
+  const cancel = () => {
+    clearTimeout(timer);
+    if (hasFrames) {
+      window.cancelAnimationFrame(frameId);
+    }
+  };
+  const finish = () => {
+    cancel();
+    callback();
+  };
+  const onFrame = () => {
+    if (Date.now() >= due) {
+      finish();
+    } else {
+      frameId = window.requestAnimationFrame(onFrame);
+    }
+  };
+  try {
+    timer = setTimeout(finish, ms);
+  } catch (e) {
+    return () => {}; // the engine refuses in a frame that is being removed
+  }
+  if (hasFrames) {
+    frameId = window.requestAnimationFrame(onFrame);
+  }
+  return cancel;
+};
+
+/**
+ * UXP: run a callback when the browser is idle, or after a limit. Upstream
+ * waits for requestIdleCallback alone, which promises nothing: Pale Moon 28
+ * may lack it, a page that is always busy starves it (34 seconds on ted.com),
+ * and a page's own polyfill replaces it, working or not.
+ * @param {Function} callback - Called once
+ * @param {IdleRequestOptions} [options] - Passed on; its timeout is the limit
+ * @returns {Function} Cancels the call
+ */
+window.VSC.DomUtils.whenIdle = function (callback, ...options) {
+  const limit = (options[0] && options[0].timeout) || IDLE_LIMIT_MS;
+  const native = typeof window.requestIdleCallback === 'function';
+  let idleId;
+  const cancel = () => {
+    cancelLimit();
+    if (native && typeof window.cancelIdleCallback === 'function') {
+      window.cancelIdleCallback(idleId);
+    }
+  };
+  let called = false;
+  const once = (...args) => {
+    if (!called) {
+      called = true;
+      cancelLimit();
+      callback(...args);
+    }
+  };
+  const cancelLimit = window.VSC.DomUtils.after(native ? limit : 50, once);
+  if (native) {
+    try {
+      idleId = window.requestIdleCallback(once, ...options);
+    } catch (e) {
+      // Thrown in a frame that is being taken off its page.
+    }
+  }
+  return cancel;
+};
+
 /**
  * Initialize document when ready
  * @param {Document} document - Document to initialize
@@ -107,10 +199,50 @@ window.VSC.DomUtils.initializeWhenReady = function (document, callback) {
         }
       };
       document.addEventListener('readystatechange', handleReadyStateChange);
+      window.VSC.DomUtils.after(START_LIMIT_MS, handleWindowLoad);
     }
   }
 
   window.VSC.logger.debug('End initializeWhenReady');
+};
+
+/**
+ * Run read-only work below the page's own tasks.
+ *
+ * A background-priority task only gets a turn when the page has no
+ * user-visible work queued, and a `scheduler.yield()` inside it inherits
+ * that priority. Plain `scheduler.yield()` would instead resume ahead of the
+ * page's queued timers and tasks, which is the wrong manners for an
+ * extension. Falls back to an idle callback where the scheduler is missing.
+ * @param {Function} task - Sync or async work to run
+ * @returns {Promise} Settles with the task
+ */
+window.VSC.DomUtils.runInBackground = function (task) {
+  const scheduler = window.scheduler;
+  if (scheduler && typeof scheduler.postTask === 'function') {
+    return scheduler.postTask(task, { priority: 'background' });
+  }
+  return new Promise((resolve, reject) => {
+    const run = () => Promise.resolve().then(task).then(resolve, reject);
+    window.VSC.DomUtils.whenIdle(run);
+  });
+};
+
+/**
+ * Give the page a turn from inside runInBackground() work, then resume.
+ * `scheduler.yield()` is newer than our minimum Chrome; queuing an empty
+ * background task and resuming behind it has the same effect.
+ * @returns {Promise<void>}
+ */
+window.VSC.DomUtils.yieldToPage = function () {
+  const scheduler = window.scheduler;
+  if (scheduler && typeof scheduler.yield === 'function') {
+    return scheduler.yield();
+  }
+  if (scheduler && typeof scheduler.postTask === 'function') {
+    return scheduler.postTask(() => {}, { priority: 'background' });
+  }
+  return new Promise((resolve) => window.VSC.DomUtils.after(0, resolve));
 };
 
 /**

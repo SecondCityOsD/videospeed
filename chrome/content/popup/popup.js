@@ -1,6 +1,6 @@
 /**
  * Video Speed Controller — Popup (XUL, UXP/chrome context)
- * Tracks upstream 0.11.2 src/ui/popup/popup.js.
+ * Tracks upstream 0.12.0 src/ui/popup/popup.js.
  */
 
 Components.utils.import("chrome://videospeed-modules/content/VSCPrefs.jsm");

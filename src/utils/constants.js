@@ -2,7 +2,7 @@
  * Constants and default values for Video Speed Controller
  */
 
-// UXP: the fork loads every module as its own classic <script> in page scope;
+// UXP: the fork runs every module as its own classic script in page scope;
 // upstream gets one esbuild IIFE around the whole bundle. This wrapper keeps
 // top-level bindings out of the page's global lexical scope, where a site
 // script declaring the same name would throw a redeclaration SyntaxError.
@@ -24,6 +24,9 @@ const {
   PREDEFINED_ACTIONS,
   BLACKLISTED_CODES,
   defaultKeyBindings,
+  wheelInputFromEvent,
+  matchesWheelInput,
+  isTouchpadScroll,
   MESSAGE_TYPES,
   DEFAULT_LAST_SPEED,
   LOG_LEVELS,
@@ -90,6 +93,9 @@ if (!window.VSC.Constants.DEFAULT_SETTINGS) {
   window.VSC.Constants.KEYCODE_TO_CODE = KEYCODE_TO_CODE;
   window.VSC.Constants.displayKeyFromCode = displayKeyFromCode;
   window.VSC.Constants.BLACKLISTED_CODES = BLACKLISTED_CODES;
+  window.VSC.Constants.wheelInputFromEvent = wheelInputFromEvent;
+  window.VSC.Constants.matchesWheelInput = matchesWheelInput;
+  window.VSC.Constants.isTouchpadScroll = isTouchpadScroll;
   window.VSC.Constants.PREDEFINED_ACTIONS = PREDEFINED_ACTIONS;
 }
 
